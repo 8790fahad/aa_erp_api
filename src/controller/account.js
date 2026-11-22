@@ -20183,6 +20183,8 @@ exports.getReceivableLedger = async (req, res) => {
  * with the same reference. Unmatched payments are vendor advances.
  * Party keys match exact ref or suffix (CUS-1795 / CUS-1795-*).
  * DR (balance > 0) → receivables/debtors; CR (balance < 0) → payables/creditors.
+ * Ledger rows are aggregated once, then joined to parties. A correlated
+ * scan per customer leaves the receivable report on "Loading...".
  */
 async function fetchPartyBalancesByDrCr(facilityId, asAtDate = null) {
   const parties = await db.sequelize.query(
@@ -20208,36 +20210,84 @@ async function fetchPartyBalancesByDrCr(facilityId, asAtDate = null) {
         c.address,
         c.phone,
         c.email,
-        COALESCE((
-          SELECT COALESCE(SUM(gl.dr), 0) - COALESCE(SUM(gl.cr), 0)
-          FROM general_ledger gl
-          WHERE gl.facility_id = :facilityId
-            AND (:asAtDate IS NULL OR gl.transaction_date <= :asAtDate)
-            AND LOWER(COALESCE(gl.type, '')) IN ('receivable', 'recevable')
-            AND (
-              gl.transaction_ref = c.customerNo
-              OR gl.transaction_ref LIKE CONCAT(c.customerNo, '-%')
-            )
-            AND NOT EXISTS (
-              SELECT 1
-              FROM general_ledger g2
-              WHERE g2.facility_id = gl.facility_id
-                AND g2.reference_number = gl.reference_number
-                AND g2.reference_number IS NOT NULL
-                AND TRIM(g2.reference_number) <> ''
-                AND (:asAtDate IS NULL OR g2.transaction_date <= :asAtDate)
-                AND LOWER(COALESCE(g2.type, '')) IN ('receivable', 'recevable')
-                AND (
-                  g2.transaction_ref = c.customerNo
-                  OR g2.transaction_ref LIKE CONCAT(c.customerNo, '-%')
-                )
-              GROUP BY g2.reference_number
-              HAVING ABS(SUM(g2.dr) - SUM(g2.cr)) > 0
-                 AND ABS(SUM(g2.dr) - SUM(g2.cr)) < 0.05
-            )
-        ), 0) AS balance
-      FROM customers c
-      WHERE c.facilityId = :facilityId
+        agg.balance
+      FROM (
+        SELECT
+          transaction_ref,
+          SUM(
+            CASE
+              WHEN ref_key <> '' AND ABS(net) > 0 AND ABS(net) < 0.05 THEN 0
+              ELSE net
+            END
+          ) AS balance
+        FROM (
+          SELECT
+            transaction_ref,
+            COALESCE(NULLIF(TRIM(reference_number), ''), '') AS ref_key,
+            SUM(dr) - SUM(cr) AS net
+          FROM general_ledger
+          WHERE facility_id = :facilityId
+            AND (:asAtDate IS NULL OR transaction_date <= :asAtDate)
+            AND LOWER(COALESCE(type, '')) IN ('receivable', 'recevable')
+          GROUP BY
+            transaction_ref,
+            COALESCE(NULLIF(TRIM(reference_number), ''), '')
+        ) by_ref
+        GROUP BY transaction_ref
+      ) agg
+      INNER JOIN customers c
+        ON c.facilityId = :facilityId
+       AND c.customerNo = agg.transaction_ref
+      WHERE ABS(agg.balance) >= 0.05
+
+      UNION ALL
+
+      SELECT
+        'customer' AS party_type,
+        c.customerNo AS party_id,
+        COALESCE(
+          NULLIF(TRIM(c.fullname), ''),
+          NULLIF(TRIM(c.company_name), ''),
+          NULLIF(TRIM(CONCAT(IFNULL(c.first_name, ''), ' ', IFNULL(c.last_name, ''))), ''),
+          c.customerNo
+        ) AS party_name,
+        c.address,
+        c.phone,
+        c.email,
+        suffix.balance
+      FROM (
+        SELECT transaction_ref, balance
+        FROM (
+          SELECT
+            transaction_ref,
+            SUM(
+              CASE
+                WHEN ref_key <> '' AND ABS(net) > 0 AND ABS(net) < 0.05 THEN 0
+                ELSE net
+              END
+            ) AS balance
+          FROM (
+            SELECT
+              transaction_ref,
+              COALESCE(NULLIF(TRIM(reference_number), ''), '') AS ref_key,
+              SUM(dr) - SUM(cr) AS net
+            FROM general_ledger
+            WHERE facility_id = :facilityId
+              AND (:asAtDate IS NULL OR transaction_date <= :asAtDate)
+              AND LOWER(COALESCE(type, '')) IN ('receivable', 'recevable')
+            GROUP BY
+              transaction_ref,
+              COALESCE(NULLIF(TRIM(reference_number), ''), '')
+          ) by_ref
+          GROUP BY transaction_ref
+        ) rolled
+        WHERE transaction_ref LIKE '%-%-%'
+      ) suffix
+      INNER JOIN customers c
+        ON c.facilityId = :facilityId
+       AND suffix.transaction_ref LIKE CONCAT(c.customerNo, '-%')
+       AND suffix.transaction_ref <> c.customerNo
+      WHERE ABS(suffix.balance) >= 0.05
 
       UNION ALL
 
@@ -20248,33 +20298,60 @@ async function fetchPartyBalancesByDrCr(facilityId, asAtDate = null) {
         s.address,
         s.phone,
         s.email,
-        COALESCE(SUM(open_ap.ref_net), 0) AS balance
-      FROM suppliersinfo s
-      LEFT JOIN (
-        SELECT
-          gl.transaction_ref AS party_ref,
-          LEAST(
-            0,
-            COALESCE(SUM(gl.dr), 0) - COALESCE(SUM(gl.cr), 0)
-          ) AS ref_net
-        FROM general_ledger gl
-        WHERE gl.facility_id = :facilityId
-          AND (:asAtDate IS NULL OR gl.transaction_date <= :asAtDate)
-          AND LOWER(COALESCE(gl.type, '')) IN ('payable', 'payables', 'payment')
-          AND gl.transaction_ref IS NOT NULL
-          AND gl.transaction_ref != ''
-        GROUP BY gl.transaction_ref, gl.reference_number
-        HAVING ABS(COALESCE(SUM(gl.dr), 0) - COALESCE(SUM(gl.cr), 0)) >= 0.05
+        COALESCE(open_ap.balance, 0) AS balance
+      FROM (
+        SELECT party_ref, SUM(ref_net) AS balance
+        FROM (
+          SELECT
+            transaction_ref AS party_ref,
+            LEAST(0, SUM(dr) - SUM(cr)) AS ref_net
+          FROM general_ledger
+          WHERE facility_id = :facilityId
+            AND (:asAtDate IS NULL OR transaction_date <= :asAtDate)
+            AND LOWER(COALESCE(type, '')) IN ('payable', 'payables', 'payment')
+            AND transaction_ref IS NOT NULL
+            AND transaction_ref != ''
+          GROUP BY transaction_ref, reference_number
+          HAVING ABS(SUM(dr) - SUM(cr)) >= 0.05
+        ) per_bill
+        GROUP BY party_ref
       ) open_ap
-        ON open_ap.party_ref = s.supplier_number
-        OR open_ap.party_ref LIKE CONCAT(s.supplier_number, '-%')
-      WHERE s.facilityId = :facilityId
-      GROUP BY
-        s.supplier_number,
-        s.supplier_name,
+      INNER JOIN suppliersinfo s
+        ON s.facilityId = :facilityId
+       AND s.supplier_number = open_ap.party_ref
+      WHERE ABS(open_ap.balance) >= 0.05
+
+      UNION ALL
+
+      SELECT
+        'supplier' AS party_type,
+        s.supplier_number AS party_id,
+        s.supplier_name AS party_name,
         s.address,
         s.phone,
-        s.email
+        s.email,
+        suffix_ap.balance
+      FROM (
+        SELECT party_ref, SUM(ref_net) AS balance
+        FROM (
+          SELECT
+            transaction_ref AS party_ref,
+            LEAST(0, SUM(dr) - SUM(cr)) AS ref_net
+          FROM general_ledger
+          WHERE facility_id = :facilityId
+            AND (:asAtDate IS NULL OR transaction_date <= :asAtDate)
+            AND LOWER(COALESCE(type, '')) IN ('payable', 'payables', 'payment')
+            AND transaction_ref LIKE '%-%-%'
+          GROUP BY transaction_ref, reference_number
+          HAVING ABS(SUM(dr) - SUM(cr)) >= 0.05
+        ) per_bill
+        GROUP BY party_ref
+      ) suffix_ap
+      INNER JOIN suppliersinfo s
+        ON s.facilityId = :facilityId
+       AND suffix_ap.party_ref LIKE CONCAT(s.supplier_number, '-%')
+       AND suffix_ap.party_ref <> s.supplier_number
+      WHERE ABS(suffix_ap.balance) >= 0.05
     ) parties
     WHERE ABS(COALESCE(balance, 0)) >= 0.05
     ORDER BY party_name ASC
@@ -20433,9 +20510,18 @@ exports.getDebtorsCreditorsCombinedReport = async (req, res) => {
  * Customer deposit balance: GL type = 'deposit', SUM(cr) - SUM(dr) per party.
  * Supplier advance balance: GL type IN ('accrued', 'advance'), SUM(dr) - SUM(cr),
  * plus payment debits that are not matched to a bill on the same reference.
+ * Both sides aggregate the ledger once. The deposit page only needs customers;
+ * the advance page only needs suppliers.
  */
-async function fetchDepositAdvanceBalances(facilityId, asAtDate = null) {
-  const customerDepositRows = await db.sequelize.query(
+async function fetchDepositAdvanceBalances(facilityId, asAtDate = null, side = "both") {
+  const queryOpts = {
+    replacements: { facilityId, asAtDate: asAtDate || null },
+    type: QueryTypes.SELECT,
+  };
+  const [customerDepositRows, supplierAdvanceRows] = await Promise.all([
+    side === "supplier"
+      ? []
+      : db.sequelize.query(
     `
     SELECT
       c.customerNo AS party_id,
@@ -20448,29 +20534,37 @@ async function fetchDepositAdvanceBalances(facilityId, asAtDate = null) {
       c.address,
       c.phone,
       c.email,
-      COALESCE((
-        SELECT COALESCE(SUM(gl.cr), 0) - COALESCE(SUM(gl.dr), 0)
-        FROM general_ledger gl
-        WHERE gl.facility_id = :facilityId
-          AND (:asAtDate IS NULL OR gl.transaction_date <= :asAtDate)
-          AND LOWER(COALESCE(gl.type, '')) = 'deposit'
-          AND (
-            gl.transaction_ref = c.customerNo
-            OR gl.transaction_ref LIKE CONCAT(c.customerNo, '-%')
-          )
-      ), 0) AS balance
+      COALESCE(dep.balance, 0) AS balance
     FROM customers c
+    INNER JOIN (
+      SELECT
+        c2.customerNo AS party_id,
+        SUM(agg.balance) AS balance
+      FROM customers c2
+      INNER JOIN (
+        SELECT
+          transaction_ref,
+          SUM(cr) - SUM(dr) AS balance
+        FROM general_ledger
+        WHERE facility_id = :facilityId
+          AND (:asAtDate IS NULL OR transaction_date <= :asAtDate)
+          AND LOWER(COALESCE(type, '')) = 'deposit'
+        GROUP BY transaction_ref
+      ) agg
+        ON agg.transaction_ref = c2.customerNo
+        OR agg.transaction_ref LIKE CONCAT(c2.customerNo, '-%')
+      WHERE c2.facilityId = :facilityId
+      GROUP BY c2.customerNo
+    ) dep ON dep.party_id = c.customerNo
     WHERE c.facilityId = :facilityId
     HAVING balance >= 0.05
     ORDER BY party_name ASC
     `,
-    {
-      replacements: { facilityId, asAtDate: asAtDate || null },
-      type: QueryTypes.SELECT,
-    },
-  );
-
-  const supplierAdvanceRows = await db.sequelize.query(
+    queryOpts,
+    ),
+    side === "customer"
+      ? []
+      : db.sequelize.query(
     `
     SELECT
       s.supplier_number AS party_id,
@@ -20482,38 +20576,50 @@ async function fetchDepositAdvanceBalances(facilityId, asAtDate = null) {
       s.address,
       s.phone,
       s.email,
-      (
-        COALESCE((
-          SELECT COALESCE(SUM(gl.dr), 0) - COALESCE(SUM(gl.cr), 0)
-          FROM general_ledger gl
-          WHERE gl.facility_id = :facilityId
-            AND (:asAtDate IS NULL OR gl.transaction_date <= :asAtDate)
-            AND LOWER(COALESCE(gl.type, '')) IN ('accrued', 'advance')
-            AND (
-              gl.transaction_ref = s.supplier_number
-              OR gl.transaction_ref LIKE CONCAT(s.supplier_number, '-%')
-            )
-        ), 0)
-        + COALESCE(SUM(prepaid.ref_net), 0)
-      ) AS balance
+      COALESCE(adv.balance, 0) + COALESCE(prepaid.balance, 0) AS balance
     FROM suppliersinfo s
     LEFT JOIN (
       SELECT
-        gl.transaction_ref AS party_ref,
-        GREATEST(
-          0,
-          COALESCE(SUM(gl.dr), 0) - COALESCE(SUM(gl.cr), 0)
-        ) AS ref_net
-      FROM general_ledger gl
-      WHERE gl.facility_id = :facilityId
-        AND (:asAtDate IS NULL OR gl.transaction_date <= :asAtDate)
-        AND LOWER(COALESCE(gl.type, '')) IN ('payable', 'payables', 'payment')
-        AND gl.transaction_ref IS NOT NULL
-        AND gl.transaction_ref != ''
-      GROUP BY gl.transaction_ref
-    ) prepaid
-      ON prepaid.party_ref = s.supplier_number
-      OR prepaid.party_ref LIKE CONCAT(s.supplier_number, '-%')
+        s2.supplier_number,
+        SUM(a.balance) AS balance
+      FROM suppliersinfo s2
+      INNER JOIN (
+        SELECT
+          transaction_ref,
+          SUM(dr) - SUM(cr) AS balance
+        FROM general_ledger
+        WHERE facility_id = :facilityId
+          AND (:asAtDate IS NULL OR transaction_date <= :asAtDate)
+          AND LOWER(COALESCE(type, '')) IN ('accrued', 'advance')
+        GROUP BY transaction_ref
+      ) a
+        ON a.transaction_ref = s2.supplier_number
+        OR a.transaction_ref LIKE CONCAT(s2.supplier_number, '-%')
+      WHERE s2.facilityId = :facilityId
+      GROUP BY s2.supplier_number
+    ) adv ON adv.supplier_number = s.supplier_number
+    LEFT JOIN (
+      SELECT
+        s2.supplier_number,
+        SUM(p.ref_net) AS balance
+      FROM suppliersinfo s2
+      INNER JOIN (
+        SELECT
+          transaction_ref,
+          GREATEST(0, SUM(dr) - SUM(cr)) AS ref_net
+        FROM general_ledger
+        WHERE facility_id = :facilityId
+          AND (:asAtDate IS NULL OR transaction_date <= :asAtDate)
+          AND LOWER(COALESCE(type, '')) IN ('payable', 'payables', 'payment')
+          AND transaction_ref IS NOT NULL
+          AND transaction_ref != ''
+        GROUP BY transaction_ref
+      ) p
+        ON p.transaction_ref = s2.supplier_number
+        OR p.transaction_ref LIKE CONCAT(s2.supplier_number, '-%')
+      WHERE s2.facilityId = :facilityId
+      GROUP BY s2.supplier_number
+    ) prepaid ON prepaid.supplier_number = s.supplier_number
     WHERE s.facilityId = :facilityId
     GROUP BY
       s.supplier_number,
@@ -20525,11 +20631,9 @@ async function fetchDepositAdvanceBalances(facilityId, asAtDate = null) {
     HAVING balance >= 0.05
     ORDER BY party_name ASC
     `,
-    {
-      replacements: { facilityId, asAtDate: asAtDate || null },
-      type: QueryTypes.SELECT,
-    },
-  );
+    queryOpts,
+    ),
+  ]);
 
   const mapRow = (row, partyType) => ({
     party_type: partyType,
@@ -20560,6 +20664,7 @@ exports.getCustomerDepositsReport = async (req, res) => {
     const { customerDepositRows } = await fetchDepositAdvanceBalances(
       facilityId,
       asAtDate || null,
+      "customer",
     );
     const totalBalance = customerDepositRows.reduce(
       (sum, row) => sum + row.balance,
@@ -20739,6 +20844,7 @@ exports.getSupplierAdvancesReport = async (req, res) => {
     const { supplierAdvanceRows } = await fetchDepositAdvanceBalances(
       facilityId,
       asAtDate || null,
+      "supplier",
     );
     const totalBalance = supplierAdvanceRows.reduce(
       (sum, row) => sum + row.balance,
