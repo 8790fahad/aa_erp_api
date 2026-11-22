@@ -5,6 +5,7 @@ const {
   salesTypesSqlList,
   STORE_ENTRY_TYPE,
 } = require("../constants/storeEntryTypes");
+const { snapPurchaseUnitCost } = require("../utils/purchaseUnitCost");
 
 /**
  * Stock valuation unit cost = cost after tax + VAT.
@@ -32,12 +33,30 @@ function isBatchValuationMethod(method) {
   return raw === "BATCH" || raw === "BATCH BY BATCH" || raw === "SPECIFIC";
 }
 
+/** Purchase price cleans kobo. Batch cost keeps the figure stored on the receipt. */
+function usesPurchasePrice(mode) {
+  const raw = String(mode || "PURCHASE")
+    .trim()
+    .toUpperCase()
+    .replace(/[_-]+/g, " ");
+  return !(
+    raw === "BATCH" ||
+    raw === "BATCH COST" ||
+    raw === "RECEIPT" ||
+    raw === "AS RECEIVED"
+  );
+}
+
+function unitCostForReport(layerCost, listCost) {
+  return snapPurchaseUnitCost(layerCost, listCost);
+}
+
 function batchRefLabel(value) {
   const ref = String(value || "").trim();
   return ref || "—";
 }
 
-function consumeLayerQty(layers, qtyOut, matchFn = null) {
+function consumeLayerQty(layers, qtyOut, matchFn = null, fallback = true) {
   let remaining = qtyOut;
   if (matchFn) {
     for (const layer of layers) {
@@ -48,13 +67,48 @@ function consumeLayerQty(layers, qtyOut, matchFn = null) {
       remaining -= take;
     }
   }
-  for (const layer of layers) {
-    if (remaining <= 0) break;
-    if (layer.qty <= 0) continue;
-    const take = Math.min(layer.qty, remaining);
-    layer.qty -= take;
-    remaining -= take;
+  if (fallback) {
+    for (const layer of layers) {
+      if (remaining <= 0) break;
+      if (layer.qty <= 0) continue;
+      const take = Math.min(layer.qty, remaining);
+      layer.qty -= take;
+      remaining -= take;
+    }
   }
+  return remaining;
+}
+
+function sameBatchCost(layerCost, outCost) {
+  const sold = snapPurchaseUnitCost(outCost, 0);
+  if (!(sold > 0)) return true;
+  return Math.abs(snapPurchaseUnitCost(layerCost, 0) - sold) < 0.001;
+}
+
+/** Take the batch that was sold, then any other stock in that store. */
+function relieveStock(layers, qtyOut, outCost, expiry) {
+  let left = qtyOut;
+  const sold = snapPurchaseUnitCost(outCost, 0);
+  if (expiry && sold > 0) {
+    left = consumeLayerQty(
+      layers,
+      left,
+      (layer) => layer.expiry === expiry && sameBatchCost(layer.cost, sold),
+      false,
+    );
+  }
+  if (sold > 0) {
+    left = consumeLayerQty(
+      layers,
+      left,
+      (layer) => sameBatchCost(layer.cost, sold),
+      false,
+    );
+  }
+  if (expiry) {
+    left = consumeLayerQty(layers, left, (layer) => layer.expiry === expiry, false);
+  }
+  consumeLayerQty(layers, left);
 }
 
 /** Remaining stock per store + product + inbound reference_number. */
@@ -63,6 +117,7 @@ async function buildReferenceBatchItems({
   productWhereSql,
   categoryWhereSql,
   replacements,
+  usePurchasePrice = true,
 }) {
   const rows = await db.sequelize.query(
     `
@@ -144,11 +199,7 @@ async function buildReferenceBatchItems({
       });
     }
     if (qtyOut > 0) {
-      consumeLayerQty(
-        bucket.layers,
-        qtyOut,
-        expiry ? (layer) => layer.expiry === expiry : null,
-      );
+      relieveStock(bucket.layers, qtyOut, cost, expiry);
     }
   }
 
@@ -156,11 +207,12 @@ async function buildReferenceBatchItems({
   for (const bucket of buckets.values()) {
     const m = bucket.meta;
     const sell = parseFloat(m.selling_price) || 0;
+    const listCost = parseFloat(m.product_cost || 0) || 0;
     const byAmount = new Map();
     for (const layer of bucket.layers) {
       if (layer.qty <= 0.0001) continue;
-      const cost =
-        layer.cost > 0 ? layer.cost : parseFloat(m.product_cost || 0) || 0;
+      const rawCost = layer.cost > 0 ? layer.cost : listCost;
+      const cost = unitCostForReport(rawCost, listCost, usePurchasePrice);
       const amountKey = Number(cost).toFixed(2);
       if (!byAmount.has(amountKey)) {
         byAmount.set(amountKey, {
@@ -392,6 +444,7 @@ exports.getInventoryValuationReport = async (req, res) => {
       facilityId,
       asOfDate,
       valuationMethod = "FIFO",
+      costPriceMode = "PURCHASE",
       branchId,
       warehouseId,
       productId,
@@ -516,6 +569,7 @@ exports.getInventoryValuationReport = async (req, res) => {
         t.status,
         t.quantity,
         t.avco_cost AS cost_per_unit,
+        t.list_cost,
         t.quantity * t.avco_cost AS total_value,
         t.quantity * t.selling_price AS selling_amount,
         t.branch_id,
@@ -536,6 +590,7 @@ exports.getInventoryValuationReport = async (req, res) => {
           COALESCE(MAX(br.branch_name), '') AS warehouse_name,
           COALESCE(MAX(br.branch_name), '') AS warehouse_location,
           COALESCE(MAX(p.selling_price), 0) AS selling_price,
+          COALESCE(p.cost_price, 0) AS list_cost,
           MAX(
             CASE
               WHEN se.receive_date IS NOT NULL AND se.receive_date > '2000-01-01'
@@ -580,14 +635,30 @@ exports.getInventoryValuationReport = async (req, res) => {
       type: db.sequelize.QueryTypes.SELECT,
     });
 
+    const usePurchasePrice = usesPurchasePrice(costPriceMode);
+
     if (isBatchValuationMethod(valuationMethod)) {
       finishedGoods = await buildReferenceBatchItems({
         warehouseJoinSql,
         productWhereSql,
         categoryWhereSql,
         replacements,
+        usePurchasePrice,
       });
     }
+
+    finishedGoods = finishedGoods.map((item) => {
+      const list = parseFloat(item.list_cost ?? item.product_cost ?? 0) || 0;
+      const snapped = unitCostForReport(item.cost_per_unit, list, usePurchasePrice);
+      const qty = parseFloat(item.quantity) || 0;
+      const current = Number(item.cost_per_unit) || 0;
+      if (Math.abs(current - snapped) < 0.001) return item;
+      return {
+        ...item,
+        cost_per_unit: snapped,
+        total_value: Number((qty * snapped).toFixed(2)),
+      };
+    });
 
     finishedGoods = finishedGoods.filter((item) => {
       const store = String(
@@ -666,6 +737,7 @@ exports.getInventoryValuationReport = async (req, res) => {
         reportInfo: {
           asOfDate,
           valuationMethod,
+          costPriceMode: usePurchasePrice ? "PURCHASE" : "BATCH",
           generatedAt: moment().format("YYYY-MM-DD HH:mm:ss"),
           branchId: hasWarehouse ? warehouseIdNum : null,
           productId: hasProductId ? productIdNum : null,
@@ -693,6 +765,7 @@ exports.getInventoryValuationCostLayers = async (req, res) => {
       branchId,
       warehouseId,
       valuationMethod,
+      costPriceMode = "PURCHASE",
       referenceNumber,
       unitCost,
       costPrice,
@@ -892,16 +965,21 @@ exports.getInventoryValuationCostLayers = async (req, res) => {
           });
         }
         if (qtyOut > 0) {
-          consumeLayerQty(bucket.layers, qtyOut);
+          relieveStock(bucket.layers, qtyOut, cost, null);
         }
       }
 
+      const listCost = parseFloat(item.list_cost || 0) || 0;
+      const useLayerPurchase = usesPurchasePrice(costPriceMode);
+      const wantedSnap = wantedCost
+        ? unitCostForReport(Number(wantedCost), listCost, useLayerPurchase).toFixed(2)
+        : "";
       const remainingByAmount = new Map();
       for (const bucket of buckets.values()) {
         for (const layer of bucket.layers) {
           if (layer.qty <= 0.0001) continue;
-          const costKey = Number(layer.cost || 0).toFixed(2);
-          if (wantedCost && costKey !== wantedCost) continue;
+          const costKey = unitCostForReport(layer.cost || 0, listCost, useLayerPurchase).toFixed(2);
+          if (wantedSnap && costKey !== wantedSnap) continue;
           if (wantedRef && layer.ref !== wantedRef) continue;
           const warehouse = layer.warehouse || bucket.warehouse || "";
           const key = `${warehouse}|${costKey}`;
@@ -917,7 +995,7 @@ exports.getInventoryValuationCostLayers = async (req, res) => {
           }
           const agg = remainingByAmount.get(key);
           agg.qty += layer.qty;
-          agg.value += layer.qty * (layer.cost || 0);
+          agg.value += layer.qty * Number(costKey);
           if (layer.date && (!agg.txn_date || new Date(layer.date) > new Date(agg.txn_date))) {
             agg.txn_date = layer.date;
             agg.type = layer.type;
@@ -937,14 +1015,24 @@ exports.getInventoryValuationCostLayers = async (req, res) => {
       const remainingCosts = new Set(
         remainingBatches.map((row) => Number(row.cost_price || 0).toFixed(2)),
       );
-      const shownLayers = (layers || []).filter((row) => {
-        const costKey = Number(row.cost_price || 0).toFixed(2);
-        if (wantedCost) return costKey === wantedCost;
-        if (wantedRef) {
-          return String(row.reference_number || "").trim() === wantedRef;
-        }
-        return remainingCosts.has(costKey);
-      });
+      const shownLayers = (layers || [])
+        .filter((row) => {
+          const costKey = unitCostForReport(row.cost_price, listCost, useLayerPurchase).toFixed(2);
+          if (wantedSnap) return costKey === wantedSnap;
+          if (wantedRef) {
+            return String(row.reference_number || "").trim() === wantedRef;
+          }
+          return remainingCosts.has(costKey);
+        })
+        .map((row) => {
+          const costKey = unitCostForReport(row.cost_price, listCost, useLayerPurchase);
+          const qty = parseFloat(row.qty_in) || 0;
+          return {
+            ...row,
+            cost_price: costKey,
+            line_value: Number((qty * costKey).toFixed(2)),
+          };
+        });
       const shownByCost = remainingBatches.map((row) => ({
         type: row.type,
         warehouse_name: row.warehouse_name,

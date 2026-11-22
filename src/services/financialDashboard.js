@@ -8,6 +8,9 @@ const {
   cogsJournalSql,
   misplacedPlSql,
 } = require("../utils/plAmountSql");
+const {
+  fetchEnrichedSalesInvoices,
+} = require("./salesInvoiceSettlement");
 
 const EXPENSE_COLORS = [
   "#CC4D3D",
@@ -891,40 +894,13 @@ const EMPTY_AGING = () => ({
 });
 
 async function fetchReceivablePayableSummary(sequelize, facilityId, asOfDate) {
-  const salesRows = await sequelize.query(
-    `
-      SELECT
-        i.amount,
-        COALESCE(payments.total_paid, 0) AS total_paid,
-        (i.amount - COALESCE(payments.total_paid, 0)) AS amount_due,
-        i.due_date
-      FROM invoices i
-      LEFT JOIN (
-        SELECT
-          reference_number AS transaction_ref,
-          facility_id,
-          SUM(
-            CASE
-              WHEN type = 'bank' THEN cr
-              WHEN type = 'payment' THEN dr
-              ELSE 0
-            END
-          ) AS total_paid
-        FROM general_ledger
-        WHERE type IN ('bank', 'payment')
-          AND facility_id = :facilityId
-          AND reference_number IS NOT NULL
-          AND reference_number != ''
-        GROUP BY reference_number, facility_id
-      ) payments
-        ON ${sqlEq("payments.transaction_ref", "i.invoice_ref")}
-        AND ${sqlEq("payments.facility_id", "i.facility_id")}
-      WHERE i.type = 'sales'
-        AND i.facility_id = :facilityId
-    `,
-    { replacements: { facilityId }, type: QueryTypes.SELECT },
-  );
+  // Customer receipts are bank/deposit debits, and the open balance is the
+  // receivable leg still on the invoice. The supplier formula (bank credit)
+  // never sees those receipts, so it left the full invoice in the aging.
+  const salesRows = await fetchEnrichedSalesInvoices(sequelize, facilityId);
 
+  // Supplier bills are settled by a bank credit or a payment debit
+  // (goods-in-transit applied to the bill). Do not use the sales formula here.
   const purchaseRows = await sequelize.query(
     `
       SELECT

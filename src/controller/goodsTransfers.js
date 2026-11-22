@@ -5,6 +5,7 @@ const moment = require("moment");
 const db = require("../models");
 const inventoryCtrl = require("./inventory");
 const { STORE_ENTRY_TYPE } = require("../constants/storeEntryTypes");
+const { snapPurchaseUnitCost } = require("../utils/purchaseUnitCost");
 const { notifyWorkflowPosting, WORKFLOW_NEXT } = require("../services/workflowMail");
 
 /**
@@ -731,14 +732,17 @@ exports.approveGoodsTransfer = async (req, res) => {
         transaction: t,
       });
 
-      const cost = await resolveUnitCostForTransfer({
-        sku,
-        facilityId,
-        methodKey,
-        expiry: expiryDate || line.expiry_date,
-        batchId: line.batch_id || line.batch_no,
-        transaction: t,
-      });
+      const cost = snapPurchaseUnitCost(
+        await resolveUnitCostForTransfer({
+          sku,
+          facilityId,
+          methodKey,
+          expiry: expiryDate || line.expiry_date,
+          batchId: line.batch_id || line.batch_no,
+          transaction: t,
+        }),
+        product?.cost_price,
+      );
       if (cost <= 0) {
         await t.rollback();
         return res.status(400).json({

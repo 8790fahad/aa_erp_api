@@ -5,6 +5,7 @@ const db = require("../models");
 const { recordActivity } = require("./activityAuditService");
 const { costIncludesInputVat } = require("../constants/taxableStatus");
 const inventoryCtrl = require("../controller/inventory");
+const { snapPurchaseUnitCost } = require("../utils/purchaseUnitCost");
 
 const VERIFICATION_STATUSES = [
   "awaiting_payment",
@@ -53,10 +54,12 @@ async function reversedStockPrice({
 
   const product = await db.Product.findOne({
     where: { sku: productId, facility_id: facilityId },
-    attributes: ["taxable"],
+    attributes: ["taxable", "cost_price"],
     transaction,
   });
   const vatable = costIncludesInputVat(product?.taxable);
+  const atPurchasePrice = (gross) =>
+    snapPurchaseUnitCost(gross, product?.cost_price);
   const vatPer = lineVat / q;
   const vatInsideUnit = unit - unit / 1.075;
   const vatAlreadyInside = vatPer > 0 && Math.abs(vatPer - vatInsideUnit) < 1;
@@ -99,10 +102,10 @@ async function reversedStockPrice({
   if (net > 0 && vat > 0.004) {
     const whole = Number((net + vat).toFixed(2));
     if (whole > unit + 0.004) {
-      return { cost_price: whole, vat_amount: 0 };
+      return { cost_price: atPurchasePrice(whole), vat_amount: 0 };
     }
   }
-  return { cost_price: unit, vat_amount: 0 };
+  return { cost_price: atPurchasePrice(unit), vat_amount: 0 };
 }
 
 function normalizeHistory(history) {
