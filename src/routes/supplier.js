@@ -113,6 +113,10 @@ module.exports = (app) => {
     "/api/v1/update-supplier-payment",
     supplierAdvancePayment.updateSupplierPayment,
   );
+  app.post(
+    "/api/v1/delete-supplier-payment",
+    supplierAdvancePayment.deleteSupplierPayment,
+  );
   app.get(
     "/api/v1/get-supplier-advance-history",
     supplierAdvancePayment.getSupplierAdvanceHistory,

@@ -10,6 +10,60 @@ function normalizeDateOnly(value) {
   return d.toISOString().slice(0, 10);
 }
 
+/** Invoice Correction delete must take the sale off every screen, not only the invoice list. */
+async function removeSalesWorkflowForInvoice(facilityId, invoiceRef, transaction) {
+  const ref = String(invoiceRef || "").trim();
+  if (!facilityId || !ref) {
+    return { workflows: 0, fulfillments: 0, notifications: 0 };
+  }
+
+  let fulfillments = 0;
+  if (db.SaleFulfillment) {
+    const packs = await db.SaleFulfillment.findAll({
+      where: { facility_id: facilityId, sale_code: ref },
+      attributes: ["id"],
+      transaction,
+    });
+    const ids = packs.map((p) => p.id).filter((id) => id != null);
+    if (ids.length && db.SaleFulfillmentLine) {
+      await db.SaleFulfillmentLine.destroy({
+        where: { fulfillment_id: { [Op.in]: ids } },
+        transaction,
+      });
+    }
+    fulfillments = await db.SaleFulfillment.destroy({
+      where: { facility_id: facilityId, sale_code: ref },
+      transaction,
+    });
+  }
+
+  let workflows = 0;
+  if (db.SaleWorkflow) {
+    workflows = await db.SaleWorkflow.destroy({
+      where: { facility_id: facilityId, sale_code: ref },
+      transaction,
+    });
+  }
+
+  let notifications = 0;
+  if (db.notifications) {
+    notifications = await db.notifications.destroy({
+      where: {
+        facility_id: facilityId,
+        entity_type: "invoice",
+        entity_id: ref,
+      },
+      transaction,
+    });
+  }
+
+  return {
+    workflows: workflows || 0,
+    fulfillments: fulfillments || 0,
+    notifications: notifications || 0,
+  };
+}
+
 exports.listInvoicesForCorrection = async (req, res) => {
   try {
     const { facilityId, q = "", limit = 30 } = req.query;
@@ -1569,10 +1623,19 @@ exports.deleteInvoiceWithLedger = async (req, res) => {
       transaction,
     });
 
+    let removedWorkflow = { workflows: 0, fulfillments: 0, notifications: 0 };
+    if (invoiceType === "sales") {
+      removedWorkflow = await removeSalesWorkflowForInvoice(
+        facilityId,
+        normalizedRef,
+        transaction,
+      );
+    }
+
     await transaction.commit();
     return res.status(200).json({
       success: true,
-      message: "Invoice and linked ledger entries deleted successfully",
+      message: "Invoice, ledger, and sales workflow deleted successfully",
       result: {
         invoice_ref: normalizedRef,
         type: invoice.type,
@@ -1580,6 +1643,9 @@ exports.deleteInvoiceWithLedger = async (req, res) => {
         deleted_store_entries: deletedStoreEntries || 0,
         deleted_supplier_entries: deletedSupplierEntries || 0,
         deleted_customer_entries: deletedCustomerEntries || 0,
+        deleted_workflows: removedWorkflow.workflows,
+        deleted_fulfillments: removedWorkflow.fulfillments,
+        deleted_notifications: removedWorkflow.notifications,
       },
     });
   } catch (error) {

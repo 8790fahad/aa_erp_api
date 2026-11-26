@@ -6134,16 +6134,14 @@ exports.createSale = async (req, res) => {
       console.log(`No invoice created - all items are Pro-bono (${saleRef})`);
     }
 
-    await t.commit();
-
-    // Sales Management workflow (Cash/Transfer confirm or Credit approval → fulfillment)
+    // Workflow is part of the same save as the invoice. A failure here rolls the sale back
+    // instead of leaving a workflow with no invoice row.
     let workflowRow = null;
-    try {
-      const {
-        createSaleWorkflowRecord,
-        normalizePaymentType,
-      } = require("./saleWorkflow");
-      workflowRow = await createSaleWorkflowRecord({
+    const {
+      createSaleWorkflowRecord,
+      normalizePaymentType,
+    } = require("./saleWorkflow");
+    workflowRow = await createSaleWorkflowRecord({
         facilityId,
         saleCode: saleRef,
         customerNo: customer_id,
@@ -6179,10 +6177,10 @@ exports.createSale = async (req, res) => {
         assignedCashierId: assigned_cashier_id || cashier_user_id || null,
         assignedCashierName: assigned_cashier_name || cashier_name || null,
         pendingSaleLedger: ledgerEntries,
-      });
-    } catch (wfErr) {
-      console.error("Sale workflow create skipped:", wfErr?.message || wfErr, wfErr?.stack || "");
-    }
+      },
+      t,
+    );
+    await t.commit();
 
     // Email + privilege-scoped in-app: creator, then people who can open the next page
     try {

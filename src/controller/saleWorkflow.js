@@ -424,6 +424,24 @@ function queuePendingSaleLedger(history, ledgerEntries, userId) {
  * Create Invoice does not post GL. Post the queued sale ledger the first time
  * verification completes (cashier confirm, credit approval, or apply deposit).
  */
+/** A paid sale must still have its invoices row. Pro-bono (amount 0) has no invoice on purpose. */
+async function missingSalesInvoiceMessage(facilityId, saleCode, amount, transaction) {
+  if (!(Number(amount) > 0.009) || !facilityId || !saleCode || !db.Invoice) {
+    return null;
+  }
+  const invoice = await db.Invoice.findOne({
+    where: {
+      facility_id: facilityId,
+      invoice_ref: String(saleCode).trim(),
+      type: "sales",
+    },
+    attributes: ["invoice_id"],
+    transaction,
+  });
+  if (invoice) return null;
+  return `Invoice ${saleCode} is not on the invoice list, so it cannot be collected or moved forward.`;
+}
+
 async function flushPendingSaleLedger(row, transaction) {
   if (!row) return { posted: false };
   const list = [...normalizeHistory(row.history)];
@@ -2156,6 +2174,20 @@ exports.advanceSaleWorkflow = async (req, res) => {
       return res.status(404).json({
         success: false,
         message: "Workflow not found",
+      });
+    }
+
+    const missingInvoice = await missingSalesInvoiceMessage(
+      facilityId,
+      row.sale_code,
+      row.amount,
+      transaction,
+    );
+    if (missingInvoice) {
+      await transaction.rollback();
+      return res.status(409).json({
+        success: false,
+        message: missingInvoice,
       });
     }
 
@@ -4255,6 +4287,20 @@ exports.cashierConfirmPayment = async (req, res) => {
       });
     }
     const row = locked.row;
+
+    const missingInvoice = await missingSalesInvoiceMessage(
+      row.facility_id,
+      row.sale_code,
+      row.amount,
+      transaction,
+    );
+    if (missingInvoice) {
+      await transaction.rollback();
+      return res.status(409).json({
+        success: false,
+        message: missingInvoice,
+      });
+    }
 
     let collectorName =
       String(req.body.collector_name || req.body.updated_by_name || "").trim() ||

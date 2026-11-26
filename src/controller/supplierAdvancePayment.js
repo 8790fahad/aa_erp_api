@@ -2507,6 +2507,164 @@ exports.updateSupplierPayment = async (req, res) => {
   }
 };
 
+/**
+ * Delete a Pay Bills payment (SAP-). Removes the receipt, its cash/bank and
+ * advance lines, and the bill lines posted with it so those bills are unpaid again.
+ * POST /api/v1/delete-supplier-payment
+ */
+exports.deleteSupplierPayment = async (req, res) => {
+  const { facilityId, userId, receipt_no, receiptNo: receiptFromBody } = req.body || {};
+  const facility = facilityId;
+  const receiptNo = String(receipt_no || receiptFromBody || "").trim();
+  if (!/^SAP[-_]/i.test(receiptNo)) {
+    return res.status(400).json({
+      success: false,
+      error: "Only a Pay Bills payment (SAP-) can be deleted.",
+    });
+  }
+  if (!facility) {
+    return res.status(400).json({ success: false, error: "facilityId is required" });
+  }
+  if (!userId) {
+    return res.status(400).json({ success: false, error: "userId is required" });
+  }
+
+  try {
+    const entries = await SupplierEntry.findAll({
+      where: { facilityId: facility, receiptNo },
+    });
+    if (!entries.length) {
+      return res.status(404).json({ success: false, error: "Payment not found" });
+    }
+
+    const supplierNo = String(entries[0].supplier_number || "").trim();
+    const oldAmount = roundMoney(
+      entries.reduce((sum, entry) => sum + (parseFloat(entry.cost) || 0), 0),
+    );
+    const receiptLines = await GeneralLedger.findAll({
+      where: { facility_id: facility, reference_number: receiptNo },
+    });
+    const createdAt = entries[0].created_at || entries[0].transaction_date;
+    const assignedRows = await findAssignedBillPayments(
+      facility,
+      receiptNo,
+      supplierNo,
+      createdAt,
+    );
+
+    const bankTotal = roundMoney(
+      receiptLines
+        .filter(
+          (line) =>
+            String(line.type || "").toLowerCase() === "bank" || Number(line.cr) > 0,
+        )
+        .reduce((sum, line) => sum + (parseFloat(line.cr) || 0), 0),
+    );
+    const debitLines = receiptLines.filter((line) => Number(line.dr) > 0.009);
+    let debitTotal = roundMoney(
+      debitLines.reduce((sum, line) => sum + (parseFloat(line.dr) || 0), 0),
+    );
+    if (Math.abs(debitTotal - oldAmount) > 0.05 && assignedRows.length) {
+      debitTotal = roundMoney(
+        debitTotal +
+          assignedRows.reduce((sum, row) => sum + (parseFloat(row.dr) || 0), 0),
+      );
+    }
+    if (
+      Math.abs(bankTotal - oldAmount) > 0.05 ||
+      Math.abs(debitTotal - oldAmount) > 0.05
+    ) {
+      return res.status(400).json({
+        success: false,
+        error: "This payment was applied to bills in a way that can't be deleted.",
+      });
+    }
+
+    const oldAccrued = roundMoney(
+      debitLines
+        .filter((line) => String(line.type || "").toLowerCase() === "accrued")
+        .reduce((sum, line) => sum + (parseFloat(line.dr) || 0), 0),
+    );
+    if (oldAccrued > 0.01) {
+      const availableAccrued = await getAccruedSupplierAdvance(facility, supplierNo);
+      if (availableAccrued + 0.01 < oldAccrued) {
+        return res.status(400).json({
+          success: false,
+          error: `Vendor advance from this payment is already used. Only ₦${Number(availableAccrued).toLocaleString()} is still available.`,
+        });
+      }
+    }
+
+    const assignedIds = assignedRows
+      .map((row) => row.transaction_id)
+      .filter((id) => id != null);
+
+    await db.sequelize.transaction(async (t) => {
+      if (assignedIds.length) {
+        await GeneralLedger.destroy({
+          where: { transaction_id: assignedIds, facility_id: facility },
+          transaction: t,
+        });
+      }
+      await GeneralLedger.destroy({
+        where: { facility_id: facility, reference_number: receiptNo },
+        transaction: t,
+      });
+      await SupplierEntry.destroy({
+        where: { facilityId: facility, receiptNo },
+        transaction: t,
+      });
+      try {
+        await db.sequelize.query(
+          `DELETE FROM payment_documents
+           WHERE reference_number = :receiptNo AND facilityId = :facilityId`,
+          {
+            replacements: { receiptNo, facilityId: facility },
+            transaction: t,
+          },
+        );
+      } catch (docErr) {
+        const msg = String(docErr?.message || "");
+        if (!/doesn't exist|does not exist|ER_NO_SUCH_TABLE/i.test(msg)) {
+          throw docErr;
+        }
+      }
+    });
+
+    await recordActivity({
+      facilityId: facility,
+      userId: pickActor(req) || userId,
+      action: "delete",
+      entityType: "supplier_payment",
+      entityId: receiptNo,
+      entityLabel: entries[0].description || supplierNo,
+      before: {
+        receipt_no: receiptNo,
+        supplier_number: supplierNo,
+        amount: oldAmount,
+        bills: assignedRows.map((row) => row.reference_number),
+      },
+      remark: `${receiptNo} deleted`,
+    });
+
+    return res.json({
+      success: true,
+      message: `${receiptNo} deleted`,
+      data: {
+        reference_number: receiptNo,
+        amount: oldAmount,
+        supplier_number: supplierNo,
+      },
+    });
+  } catch (error) {
+    console.error("deleteSupplierPayment:", error);
+    return res.status(500).json({
+      success: false,
+      error: error.message || "Failed to delete payment",
+    });
+  }
+};
+
 exports.getSupplierAdvanceHistory = async (req, res) => {
   try {
     const {
