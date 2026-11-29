@@ -1,6 +1,7 @@
 const db = require("../models");
 const moment = require("moment");
 const { salesTypesSqlList } = require("../constants/storeEntryTypes");
+const { sqlAs } = require("../utils/sqlCollate");
 
 /** Normalize mixed latin1 / utf8mb4 columns before comparing. */
 const sqlEq = (a, b) =>
@@ -1058,9 +1059,33 @@ exports.getGoodsTransferProducts = async (req, res) => {
   return exports.getInventoryForGoodsTransfer(req, res);
 };
 
-// Get inventory for goods transfer (Finished Good, Resalable, By-Product)
-// Source of truth is the products table (products.js model),
-// with optional stock/branch information coming from store_entries.
+const GOODS_LIST_CACHE_MS = 4000;
+const goodsListCache = new Map();
+const goodsListInflight = new Map();
+
+function mapGoodsListRow(item, pending = 0) {
+  const qty = parseFloat(item.qty) || 0;
+  const pendingQty = Math.max(0, parseFloat(pending) || 0);
+  const productId = item.product_id;
+  return {
+    ...item,
+    product_id: productId,
+    name: item.name,
+    item_name: item.name,
+    item_code: item.item_code || productId,
+    unit_of_measure: item.unit_of_measure || "Pcs",
+    expiry_date: null,
+    qty,
+    pending_to_collect: pendingQty,
+    balance: qty,
+    total: qty + pendingQty,
+    selling_price: item.lot_selling_price || item.selling_price,
+    id: `${productId}-${item.branch_id || 0}`,
+  };
+}
+
+// Get inventory for goods transfer (Finished Good, Resalable, By-Product).
+// Filter store_entries on bare facilityId/branchId so indexes can be used.
 exports.getInventoryForGoodsTransfer = async (req, res) => {
   try {
     const { facilityId, branch_name, branchId } = req.query;
@@ -1074,15 +1099,10 @@ exports.getInventoryForGoodsTransfer = async (req, res) => {
 
     const replacements = { facilityId, branchId: 0 };
     const parsedBranchId = parseInt(branchId, 10);
-    const zoneList = ["for sales", "for sale"]
-      .map((z) => `'${z}'`)
-      .join(", ");
+    const zoneList = ["for sales", "for sale"].map((z) => `'${z}'`).join(", ");
 
     let branchCondition = "";
-    if (
-      Number.isInteger(parsedBranchId) &&
-      parsedBranchId > 0
-    ) {
+    if (Number.isInteger(parsedBranchId) && parsedBranchId > 0) {
       replacements.branchId = parsedBranchId;
       branchCondition = `
         AND LOWER(TRIM(se.branch_name)) IN (${zoneList})
@@ -1094,190 +1114,225 @@ exports.getInventoryForGoodsTransfer = async (req, res) => {
           )
         )`;
     } else if (branch_name && branch_name !== "all" && branch_name !== "") {
-      branchCondition = " AND LOWER(TRIM(se.branch_name)) = LOWER(TRIM(:branch_name))";
+      branchCondition =
+        " AND LOWER(TRIM(se.branch_name)) = LOWER(TRIM(:branch_name))";
       replacements.branch_name = branch_name;
     } else {
       branchCondition = ` AND LOWER(TRIM(se.branch_name)) IN (${zoneList})`;
     }
 
-    // Ledger qty by warehouse. Do not split by expiry — a dated opening
-    // against a no-expiry transfer otherwise shows phantom stock.
-    const stockAgg = `
-      SELECT
-        se.product_id AS product_id,
-        se.branchId AS branch_id,
-        SUM(se.qty_in) - SUM(se.qty_out) AS qty,
-        COALESCE(MAX(se.branch_name), 'for sales') AS branch_name,
-        MAX(NULLIF(se.selling_price, 0)) AS lot_selling_price
-      FROM store_entries se
-      INNER JOIN products p
-        ON ${sqlEq("se.product_id", "p.sku")}
-        AND ${sqlEq("se.facilityId", "p.facility_id")}
-      WHERE ${sqlEq("se.facilityId", ":facilityId")}
-        ${branchCondition}
-      GROUP BY
-        se.product_id,
-        se.branchId
-    `;
-
-    // Sold on invoices, minus already collected at the warehouse.
-    // Uses store_entries (written when the invoice is created) so pending
-    // appears immediately — not only after Invoice Separation packs exist.
-    // Fulfillment lines have no expiry, so pending is tracked per product/branch
-    // and shown on the no-expiry lot (or the only lot) in the UI.
-    const pendingAgg = `
-      SELECT
-        sold.branch_id,
-        sold.product_id,
-        GREATEST(
-          sold.qty_sold - IFNULL(col.qty_collected, 0),
-          0
-        ) AS pending_to_collect
-      FROM (
-        SELECT
-          se.branchId AS branch_id,
-          se.product_id AS product_id,
-          SUM(se.qty_out) AS qty_sold
-        FROM store_entries se
-        LEFT JOIN sale_workflows sw
-          ON ${sqlEq("sw.facility_id", "se.facilityId")}
-          AND ${sqlEq("sw.sale_code", "se.reference_number")}
-        WHERE ${sqlEq("se.facilityId", ":facilityId")}
-          AND se.qty_out > 0
-          AND LOWER(TRIM(IFNULL(se.branch_name, ''))) IN (${zoneList})
-          AND (
-            LOWER(TRIM(IFNULL(se.destination, ''))) = 'sold'
-            OR LOWER(IFNULL(se.type, '')) IN (${salesTypesSqlList()})
-            OR se.reference_number LIKE 'INV-%'
-          )
-          AND LOWER(IFNULL(se.type, '')) NOT IN (
-            'service',
-            'transfer',
-            'adjustment',
-            'write-off',
-            'sales_return',
-            'purchase_return'
-          )
-          AND (
-            sw.id IS NULL
-            OR LOWER(IFNULL(sw.status, '')) NOT IN ('reversed', 'cancelled')
-          )
-          AND (:branchId = 0 OR se.branchId = :branchId)
-        GROUP BY se.branchId, se.product_id
-      ) sold
-      LEFT JOIN (
-        SELECT
-          f.branch_id,
-          l.product_id,
-          SUM(IFNULL(l.qty_collected, 0)) AS qty_collected
-        FROM sale_fulfillments f
-        INNER JOIN sale_fulfillment_lines l
-          ON l.fulfillment_id = f.id
-        WHERE ${sqlEq("f.facility_id", ":facilityId")}
-          AND (:branchId = 0 OR f.branch_id = :branchId)
-        GROUP BY f.branch_id, l.product_id
-      ) col
-        ON ${sqlEq("col.product_id", "sold.product_id")}
-       AND col.branch_id <=> sold.branch_id
-      WHERE GREATEST(sold.qty_sold - IFNULL(col.qty_collected, 0), 0) > 0
-    `;
-
-    // qty = ledger balance; pending_to_collect = sold but not collected;
-    // total = physical stock still at the warehouse (balance + pending).
-    // Keys come from stock OR pending so a zero balance still lists if
-    // there is anything waiting to be collected.
-    const buildQuery = (withPending) => `
-      SELECT
-        COALESCE(st.qty, 0) AS qty,
-        ${withPending ? "COALESCE(pc.pending_to_collect, 0)" : "0"} AS pending_to_collect,
-        COALESCE(st.branch_name, 'for sales') AS branch_name,
-        item_keys.branch_id,
-        item_keys.product_id,
-        CAST(NULL AS DATE) AS expiry_date,
-        p.name,
-        p.sku AS item_code,
-        p.unit_of_measure,
-        p.cost_price AS cost,
-        COALESCE(NULLIF(st.lot_selling_price, 0), p.selling_price) AS selling_price,
-        p.item_type,
-        p.mark_up
-      FROM (
-        SELECT CONVERT(product_id USING utf8mb4) COLLATE utf8mb4_general_ci AS product_id,
-               branch_id
-        FROM (${stockAgg}) stock_keys
-        ${
-          withPending
-            ? `UNION
-        SELECT CONVERT(product_id USING utf8mb4) COLLATE utf8mb4_general_ci AS product_id,
-               branch_id
-        FROM (${pendingAgg}) pending_keys`
-            : ""
-        }
-      ) item_keys
-      INNER JOIN products p
-        ON ${sqlEq("item_keys.product_id", "p.sku")}
-       AND ${sqlEq("p.facility_id", ":facilityId")}
-      LEFT JOIN (${stockAgg}) st
-        ON ${sqlEq("st.product_id", "item_keys.product_id")}
-       AND st.branch_id <=> item_keys.branch_id
-      ${
-        withPending
-          ? `LEFT JOIN (${pendingAgg}) pc
-        ON ${sqlEq("pc.product_id", "item_keys.product_id")}
-       AND pc.branch_id <=> item_keys.branch_id`
-          : ""
-      }
-      WHERE p.item_type IN ('Finished Good', 'Resalable', 'By-Product')
-        AND p.status = 'Active'
-        AND (
-          COALESCE(st.qty, 0) > 0
-          ${withPending ? "OR COALESCE(pc.pending_to_collect, 0) > 0" : ""}
-        )
-      ORDER BY p.name ASC
-    `;
-
-    let inventoryItems;
-    try {
-      inventoryItems = await db.sequelize.query(buildQuery(true), {
-        replacements,
-        type: db.sequelize.QueryTypes.SELECT,
+    const cacheKey = `${facilityId}|${replacements.branchId}|${replacements.branch_name || ""}`;
+    const cached = goodsListCache.get(cacheKey);
+    if (cached && Date.now() < cached.expires) {
+      return res.status(200).json({
+        success: true,
+        results: cached.results,
+        count: cached.results.length,
       });
-    } catch (pendingErr) {
-      console.warn(
-        "Goods pending-to-collect join skipped:",
-        pendingErr?.message || pendingErr,
-      );
-      inventoryItems = await db.sequelize.query(buildQuery(false), {
-        replacements,
-        type: db.sequelize.QueryTypes.SELECT,
+    }
+    const inflight = goodsListInflight.get(cacheKey);
+    if (inflight) {
+      const results = await inflight;
+      return res.status(200).json({
+        success: true,
+        results,
+        count: results.length,
       });
     }
 
-    const results = inventoryItems.map((item) => {
-      const qty = parseFloat(item.qty) || 0;
-      const pending = Math.max(0, parseFloat(item.pending_to_collect) || 0);
-      const productId = item.product_id;
-      return {
-        ...item,
-        product_id: productId,
-        name: item.name,
-        item_name: item.name,
-        item_code: item.item_code || productId,
-        unit_of_measure: item.unit_of_measure || "Pcs",
-        expiry_date: null,
-        qty,
-        pending_to_collect: pending,
-        balance: qty,
-        total: qty + pending,
-        id: `${productId}-${item.branch_id || 0}`,
-      };
-    });
+    const load = (async () => {
+      const stockRows = await db.sequelize.query(
+        `SELECT
+            se.product_id AS product_id,
+            se.branchId AS branch_id,
+            SUM(se.qty_in) - SUM(se.qty_out) AS qty,
+            COALESCE(MAX(se.branch_name), 'for sales') AS branch_name,
+            MAX(NULLIF(se.selling_price, 0)) AS lot_selling_price,
+            MAX(p.name) AS name,
+            MAX(p.sku) AS item_code,
+            MAX(p.unit_of_measure) AS unit_of_measure,
+            MAX(p.cost_price) AS cost,
+            MAX(p.selling_price) AS selling_price,
+            MAX(p.item_type) AS item_type,
+            MAX(p.mark_up) AS mark_up
+          FROM store_entries se
+          INNER JOIN products p
+            ON ${sqlAs("p.sku")} = se.product_id
+           AND ${sqlAs("p.facility_id")} = se.facilityId
+           AND p.item_type IN ('Finished Good', 'Resalable', 'By-Product')
+           AND p.status = 'Active'
+         WHERE se.facilityId = :facilityId
+           ${branchCondition}
+         GROUP BY se.product_id, se.branchId
+        HAVING SUM(se.qty_in) - SUM(se.qty_out) > 0
+         ORDER BY name ASC`,
+        {
+          replacements,
+          type: db.sequelize.QueryTypes.SELECT,
+        },
+      );
 
-    res.status(200).json({
-      success: true,
-      results,
-      count: results.length,
-    });
+      const byKey = new Map();
+      for (const row of stockRows || []) {
+        byKey.set(`${row.product_id}|${row.branch_id || 0}`, mapGoodsListRow(row, 0));
+      }
+
+      try {
+        const pendingRows = await db.sequelize.query(
+          `SELECT
+              sold.branch_id,
+              sold.product_id,
+              GREATEST(
+                sold.qty_sold - IFNULL(col.qty_collected, 0),
+                0
+              ) AS pending_to_collect
+            FROM (
+              SELECT
+                se.branchId AS branch_id,
+                se.product_id AS product_id,
+                SUM(se.qty_out) AS qty_sold
+              FROM store_entries se
+              LEFT JOIN sale_workflows sw
+                ON ${sqlAs("sw.facility_id")} = se.facilityId
+               AND ${sqlAs("sw.sale_code")} = se.reference_number
+             WHERE se.facilityId = :facilityId
+               AND se.qty_out > 0
+               AND LOWER(TRIM(IFNULL(se.branch_name, ''))) IN (${zoneList})
+               AND (
+                 LOWER(TRIM(IFNULL(se.destination, ''))) = 'sold'
+                 OR LOWER(IFNULL(se.type, '')) IN (${salesTypesSqlList()})
+                 OR se.reference_number LIKE 'INV-%'
+               )
+               AND LOWER(IFNULL(se.type, '')) NOT IN (
+                 'service',
+                 'transfer',
+                 'adjustment',
+                 'write-off',
+                 'sales_return',
+                 'purchase_return'
+               )
+               AND (
+                 sw.id IS NULL
+                 OR LOWER(IFNULL(sw.status, '')) NOT IN ('reversed', 'cancelled')
+               )
+               AND (:branchId = 0 OR se.branchId = :branchId)
+             GROUP BY se.branchId, se.product_id
+            ) sold
+            LEFT JOIN (
+              SELECT
+                f.branch_id,
+                l.product_id,
+                SUM(IFNULL(l.qty_collected, 0)) AS qty_collected
+              FROM sale_fulfillments f
+              INNER JOIN sale_fulfillment_lines l
+                ON l.fulfillment_id = f.id
+             WHERE f.facility_id = :facilityId
+               AND (:branchId = 0 OR f.branch_id = :branchId)
+             GROUP BY f.branch_id, l.product_id
+            ) col
+              ON ${sqlAs("col.product_id")} = sold.product_id
+             AND col.branch_id <=> sold.branch_id
+           WHERE GREATEST(sold.qty_sold - IFNULL(col.qty_collected, 0), 0) > 0`,
+          {
+            replacements,
+            type: db.sequelize.QueryTypes.SELECT,
+          },
+        );
+
+        const missing = [];
+        for (const row of pendingRows || []) {
+          const pendingQty = Math.max(0, parseFloat(row.pending_to_collect) || 0);
+          if (!(pendingQty > 0)) continue;
+          const key = `${row.product_id}|${row.branch_id || 0}`;
+          const existing = byKey.get(key);
+          if (existing) {
+            existing.pending_to_collect = pendingQty;
+            existing.total = (parseFloat(existing.qty) || 0) + pendingQty;
+            continue;
+          }
+          missing.push(row);
+        }
+
+        const missingSkus = [
+          ...new Set(missing.map((r) => String(r.product_id || "")).filter(Boolean)),
+        ];
+        if (missingSkus.length) {
+          const productRows = await db.sequelize.query(
+            `SELECT
+                p.sku AS product_id,
+                p.name,
+                p.sku AS item_code,
+                p.unit_of_measure,
+                p.cost_price AS cost,
+                p.selling_price,
+                p.item_type,
+                p.mark_up
+              FROM products p
+             WHERE p.facility_id = :facilityId
+               AND p.sku IN (:missingSkus)
+               AND p.item_type IN ('Finished Good', 'Resalable', 'By-Product')
+               AND p.status = 'Active'`,
+            {
+              replacements: { facilityId, missingSkus },
+              type: db.sequelize.QueryTypes.SELECT,
+            },
+          );
+          const productsBySku = new Map(
+            (productRows || []).map((p) => [String(p.product_id), p]),
+          );
+          for (const row of missing) {
+            const product = productsBySku.get(String(row.product_id));
+            if (!product) continue;
+            const key = `${row.product_id}|${row.branch_id || 0}`;
+            byKey.set(
+              key,
+              mapGoodsListRow(
+                {
+                  ...product,
+                  product_id: row.product_id,
+                  branch_id: row.branch_id,
+                  qty: 0,
+                  branch_name: "for sales",
+                  lot_selling_price: product.selling_price,
+                },
+                row.pending_to_collect,
+              ),
+            );
+          }
+        }
+      } catch (pendingErr) {
+        console.warn(
+          "Goods pending-to-collect join skipped:",
+          pendingErr?.message || pendingErr,
+        );
+      }
+
+      return [...byKey.values()].sort((a, b) =>
+        String(a.name || "").localeCompare(String(b.name || "")),
+      );
+    })();
+
+    goodsListInflight.set(cacheKey, load);
+    try {
+      const results = await load;
+      goodsListCache.set(cacheKey, {
+        results,
+        expires: Date.now() + GOODS_LIST_CACHE_MS,
+      });
+      if (goodsListCache.size > 80) {
+        const now = Date.now();
+        for (const [key, hit] of goodsListCache) {
+          if (!hit || now > hit.expires) goodsListCache.delete(key);
+        }
+      }
+      return res.status(200).json({
+        success: true,
+        results,
+        count: results.length,
+      });
+    } finally {
+      goodsListInflight.delete(cacheKey);
+    }
   } catch (error) {
     console.error("Error fetching inventory for goods transfer:", error);
     res.status(500).json({
