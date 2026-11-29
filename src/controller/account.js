@@ -9104,6 +9104,9 @@ exports.getServiceProducts = async (req, res) => {
     const rawQ = String(req.query.search || "")
       .trim()
       .replace(/[%_\\]/g, "");
+    if (rawQ && rawQ.length < 3) {
+      return res.json({ success: true, results: [] });
+    }
     const parsedLimit = parseInt(req.query.limit, 10);
     const rowLimit =
       Number.isFinite(parsedLimit) && parsedLimit > 0

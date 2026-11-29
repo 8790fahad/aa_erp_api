@@ -10,11 +10,39 @@ const SELLABLE_ZONES = [
   "finished good",
 ];
 
-const skuEq = (a, b) =>
-  `CONVERT(${a} USING utf8mb4) COLLATE utf8mb4_general_ci = CONVERT(${b} USING utf8mb4) COLLATE utf8mb4_general_ci`;
-
 const zoneListSql = () =>
   SELLABLE_ZONES.map((z) => `'${z}'`).join(", ");
+
+const zonePred = (alias = "se") =>
+  `${alias}.branch_name_norm IN (${zoneListSql()})`;
+
+const READY_CACHE_MS = 3000;
+const readyInflight = new Map();
+const readyCache = new Map();
+
+function readyCacheKey({
+  facilityId,
+  allowSalesWithoutStock,
+  search,
+  limit,
+  branchId,
+}) {
+  return [
+    String(facilityId || ""),
+    allowSalesWithoutStock ? "1" : "0",
+    String(search || "").trim().toLowerCase(),
+    String(limit || ""),
+    String(branchId || ""),
+  ].join("|");
+}
+
+function pruneReadyCache() {
+  if (readyCache.size < 80) return;
+  const now = Date.now();
+  for (const [key, hit] of readyCache) {
+    if (!hit || now > hit.expires) readyCache.delete(key);
+  }
+}
 
 /**
  * Total sellable quantity for an SKU at a branch (or facility-wide when branchId is 0).
@@ -34,8 +62,8 @@ async function getSellableQtyAtBranch({
            OR (
              EXISTS (
                SELECT 1 FROM products p
-                WHERE ${skuEq("p.sku", "se.product_id")}
-                  AND ${skuEq("p.facility_id", "se.facilityId")}
+                WHERE p.sku = se.product_id
+                  AND p.facility_id = se.facilityId
                   AND p.item_type = 'By-Product'
              )
              AND (se.branchId = 0 OR se.branchId IS NULL)
@@ -48,7 +76,7 @@ async function getSellableQtyAtBranch({
        FROM store_entries se
       WHERE se.product_id = :sku
         AND se.facilityId = :facilityId
-        AND LOWER(TRIM(se.branch_name)) IN (${zoneListSql()})
+        AND ${zonePred("se")}
         ${branchFilter}`,
     {
       replacements: {
@@ -79,7 +107,7 @@ async function listSellableBranchesForSku({ sku, facilityId, transaction }) {
         AND (b.facilityId = se.facilityId OR b.facilityId IS NULL)
       WHERE se.product_id = :sku
         AND se.facilityId = :facilityId
-        AND LOWER(TRIM(se.branch_name)) IN (${zoneListSql()})
+        AND ${zonePred("se")}
         AND se.branchId IS NOT NULL
         AND se.branchId > 0
       GROUP BY se.branchId
@@ -101,12 +129,7 @@ async function listSellableBranchesForSku({ sku, facilityId, transaction }) {
   }));
 }
 
-/**
- * Sellable stock for New Invoice, scoped to one facility.
- * Same grouping as the sales_dep view, but facilityId is applied inside the
- * price window so MySQL does not materialize every facility first.
- */
-async function listReadyForSales({
+async function queryReadyForSales({
   facilityId,
   allowSalesWithoutStock = false,
   search = "",
@@ -116,19 +139,18 @@ async function listReadyForSales({
   const rawQ = String(search || "")
     .trim()
     .replace(/[%_\\]/g, "");
+  if (rawQ && rawQ.length < 3) return [];
   const parsedLimit = parseInt(limit, 10);
   const rowLimit =
     Number.isFinite(parsedLimit) && parsedLimit > 0
       ? Math.min(parsedLimit, 50)
       : null;
 
-  const eq = (a, b) =>
-    `CONVERT(${a} USING utf8mb4) COLLATE utf8mb4_general_ci = CONVERT(${b} USING utf8mb4) COLLATE utf8mb4_general_ci`;
-  const col = (expr) =>
-    `CONVERT(${expr} USING utf8mb4) COLLATE utf8mb4_general_ci`;
-
+  const useNameContains = rawQ.length >= 2;
   const searchSql = rawQ
-    ? `AND (p.name LIKE :like OR p.sku LIKE :like OR se.product_id LIKE :like)`
+    ? useNameContains
+      ? `AND (p.sku LIKE :prefix OR p.name LIKE :like OR se.product_id LIKE :prefix)`
+      : `AND (p.sku LIKE :prefix OR se.product_id LIKE :prefix)`
     : "";
   const branchSql =
     branchId && String(branchId) !== "all" ? "AND se.branchId = :branchId" : "";
@@ -137,18 +159,15 @@ async function listReadyForSales({
 
   return db.sequelize.query(
     `WITH latest_prices AS (
-      SELECT
-        se.product_id AS product_id,
-        se.facilityId AS facilityId,
-        se.branchId AS branchId,
-        se.selling_price AS selling_price,
-        ROW_NUMBER() OVER (
-          PARTITION BY se.product_id, se.facilityId, se.branchId
-          ORDER BY se.id DESC
-        ) AS rn
+      SELECT se.product_id, se.facilityId, se.branchId, se.selling_price
       FROM store_entries se
-      WHERE se.facilityId = :facilityId
-        AND LOWER(TRIM(se.branch_name)) IN (${zoneListSql()})
+      INNER JOIN (
+        SELECT product_id, facilityId, branchId, MAX(id) AS max_id
+          FROM store_entries
+         WHERE facilityId = :facilityId
+           AND branch_name_norm IN (${zoneListSql()})
+         GROUP BY product_id, facilityId, branchId
+      ) latest ON latest.max_id = se.id
     )
     SELECT
       p.sku AS sku,
@@ -156,8 +175,8 @@ async function listReadyForSales({
       CONCAT(p.category, ' (', p.unit_of_measure, ')') AS uom_category,
       p.unit_of_measure AS uom,
       p.taxable AS taxable,
-      COALESCE(${col("se.product_id")}, ${col("p.sku")}) AS product_id,
-      COALESCE(${col("se.facilityId")}, ${col("p.facility_id")}) AS facilityId,
+      COALESCE(se.product_id, p.sku) AS product_id,
+      COALESCE(se.facilityId, p.facility_id) AS facilityId,
       se.branchId AS branchId,
       COALESCE(p.selling_price, lp.selling_price, 0) AS selling_price,
       CAST(NULL AS DATE) AS expiry_date,
@@ -172,7 +191,7 @@ async function listReadyForSales({
       p.sales_stopped,
       b.branch_name AS location_name,
       CONCAT(
-        COALESCE(${col("se.product_id")}, ${col("p.sku")}),
+        COALESCE(se.product_id, p.sku),
         '-NULL-',
         COALESCE(se.multiplier_id, 'NULL'),
         '-',
@@ -181,20 +200,19 @@ async function listReadyForSales({
         COALESCE(se.branchId, 0)
       ) AS id
     FROM products p
-    LEFT JOIN store_entries se
-      ON ${eq("se.product_id", "p.sku")}
-      AND ${eq("se.facilityId", "p.facility_id")}
-      AND se.facilityId = :facilityId
-      AND LOWER(TRIM(se.branch_name)) IN (${zoneListSql()})
+    INNER JOIN store_entries se
+      ON se.product_id = p.sku
+     AND se.facilityId = p.facility_id
+     AND se.facilityId = :facilityId
+     AND ${zonePred("se")}
     LEFT JOIN product_multipliers pm ON se.multiplier_id = pm.id
     LEFT JOIN latest_prices lp
-      ON ${eq("lp.product_id", "p.sku")}
-      AND ${eq("lp.facilityId", "p.facility_id")}
-      AND lp.branchId <=> se.branchId
-      AND lp.rn = 1
+      ON lp.product_id = p.sku
+     AND lp.facilityId = p.facility_id
+     AND lp.branchId <=> se.branchId
     LEFT JOIN branches b
       ON b.id = se.branchId
-      AND (b.facilityId = p.facility_id OR b.facilityId IS NULL)
+     AND (b.facilityId = p.facility_id OR b.facilityId IS NULL)
     WHERE p.status = 'Active'
       AND p.facility_id = :facilityId
       AND se.branchId IS NOT NULL
@@ -203,7 +221,7 @@ async function listReadyForSales({
       ${searchSql}
     GROUP BY
       p.sku,
-      ${col("se.product_id")},
+      se.product_id,
       se.multiplier_id,
       p.name,
       p.category,
@@ -211,7 +229,7 @@ async function listReadyForSales({
       p.taxable,
       p.facility_id,
       p.selling_price,
-      ${col("se.facilityId")},
+      se.facilityId,
       se.branchId,
       lp.selling_price,
       pm.multiplier_type,
@@ -226,14 +244,46 @@ async function listReadyForSales({
     {
       replacements: {
         facilityId: String(facilityId),
-        ...(rawQ ? { like: `%${rawQ}%` } : {}),
-        ...(branchId && String(branchId) !== "all"
-          ? { branchId }
+        ...(rawQ
+          ? {
+              prefix: `${rawQ}%`,
+              ...(useNameContains ? { like: `%${rawQ}%` } : {}),
+            }
           : {}),
+        ...(branchId && String(branchId) !== "all" ? { branchId } : {}),
       },
       type: db.sequelize.QueryTypes.SELECT,
     },
   );
+}
+
+/**
+ * Sellable stock for New Invoice, scoped to one facility.
+ * Coalesces identical in-flight requests so 3–5 parallel picker calls
+ * share one query instead of each scanning store_entries.
+ */
+async function listReadyForSales(args) {
+  const key = readyCacheKey(args);
+  const cached = readyCache.get(key);
+  if (cached && Date.now() < cached.expires) return cached.rows;
+
+  const pending = readyInflight.get(key);
+  if (pending) return pending;
+
+  const run = queryReadyForSales(args)
+    .then((rows) => {
+      readyCache.set(key, { rows, expires: Date.now() + READY_CACHE_MS });
+      pruneReadyCache();
+      readyInflight.delete(key);
+      return rows;
+    })
+    .catch((err) => {
+      readyInflight.delete(key);
+      throw err;
+    });
+
+  readyInflight.set(key, run);
+  return run;
 }
 
 /**
@@ -251,7 +301,7 @@ async function getSellableQtyMap({ facilityId, skus, transaction }) {
        FROM store_entries se
       WHERE se.product_id IN (:skus)
         AND se.facilityId = :facilityId
-        AND LOWER(TRIM(se.branch_name)) IN (${zoneListSql()})
+        AND ${zonePred("se")}
         AND se.branchId IS NOT NULL
         AND se.branchId > 0
       GROUP BY se.product_id, se.branchId`,
