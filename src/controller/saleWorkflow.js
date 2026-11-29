@@ -5215,6 +5215,27 @@ function goodsIssueAlreadyPrinted(history) {
   );
 }
 
+function packLooksPrinted(pack) {
+  if (!pack) return false;
+  if (pack.printed_at) return true;
+  return ["printed", "collecting", "collected"].includes(
+    String(pack.status || "").toLowerCase(),
+  );
+}
+
+/** GIN print is stored on history, or on the branch copy if print-record was skipped. */
+async function saleHasPrintedGoodsIssue(row, transaction) {
+  if (!row) return false;
+  if (goodsIssueAlreadyPrinted(row.history)) return true;
+  if (!db.SaleFulfillment) return false;
+  const packs = await db.SaleFulfillment.findAll({
+    where: { facility_id: row.facility_id, sale_code: row.sale_code },
+    attributes: ["printed_at", "status"],
+    transaction,
+  });
+  return (packs || []).some((pack) => packLooksPrinted(pack));
+}
+
 /**
  * Print all branch packs and send the sale to warehouse.
  * The row must already be loaded inside `transaction`.
@@ -5348,7 +5369,7 @@ async function releaseSaleToWarehouse(row, { updated_by, note, transaction }) {
  * and its branch copy stayed visible on Warehouse Requests.
  */
 async function releaseWarehouseIfGoodsIssuePrinted(row, updatedBy) {
-  if (!row || !goodsIssueAlreadyPrinted(row.history)) return row;
+  if (!row) return row;
   const pendingMode = getPendingPaymentMode(row.history);
   const parkedOnModeSwitch =
     row.status === "awaiting_payment_mode_approval" &&
@@ -5359,6 +5380,7 @@ async function releaseWarehouseIfGoodsIssuePrinted(row, updatedBy) {
   ) {
     return row;
   }
+  if (!(await saleHasPrintedGoodsIssue(row))) return row;
 
   const transaction = await db.sequelize.transaction();
   try {
@@ -5367,7 +5389,7 @@ async function releaseWarehouseIfGoodsIssuePrinted(row, updatedBy) {
       transaction,
       lock: transaction.LOCK.UPDATE,
     });
-    if (!locked || !goodsIssueAlreadyPrinted(locked.history)) {
+    if (!locked || !(await saleHasPrintedGoodsIssue(locked, transaction))) {
       await transaction.rollback();
       return row;
     }
@@ -5605,9 +5627,11 @@ exports.recordDocumentPrint = async (req, res) => {
 };
 
 exports.markFulfillmentPrinted = async (req, res) => {
+  const transaction = await db.sequelize.transaction();
   try {
     const { facilityId, packCode, id, updated_by } = req.body || {};
     if (!facilityId || (!packCode && !id)) {
+      await transaction.rollback();
       return res.status(400).json({
         success: false,
         message: "facilityId and packCode (or id) are required",
@@ -5617,27 +5641,50 @@ exports.markFulfillmentPrinted = async (req, res) => {
     if (id) where.id = id;
     if (packCode) where.pack_code = packCode;
 
-    const row = await db.SaleFulfillment.findOne({ where });
+    const row = await db.SaleFulfillment.findOne({
+      where,
+      transaction,
+      lock: transaction.LOCK.UPDATE,
+    });
     if (!row) {
+      await transaction.rollback();
       return res.status(404).json({
         success: false,
         message: "Fulfillment pack not found",
       });
     }
 
-    const alreadyPrinted =
-      Boolean(row.printed_at) ||
-      ["printed", "collecting", "collected"].includes(
-        String(row.status || "").toLowerCase(),
-      );
-    if (alreadyPrinted) {
-      const actor = updated_by || req.user?.id;
+    const actor = updated_by || req.user?.id;
+    const alreadyPrinted = packLooksPrinted(row);
+    const workflow = db.SaleWorkflow
+      ? await db.SaleWorkflow.findOne({
+          where: { facility_id: facilityId, sale_code: row.sale_code },
+          transaction,
+          lock: transaction.LOCK.UPDATE,
+        })
+      : null;
+    const pendingMode = getPendingPaymentMode(workflow?.history);
+    const parkedOnModeSwitch =
+      workflow?.status === "awaiting_payment_mode_approval" &&
+      isSeparationQueueStatus(pendingMode?.previous_status);
+    const stillSeparating =
+      Boolean(workflow) &&
+      (SEPARATION_QUEUE_STATUSES.includes(workflow.status) ||
+        parkedOnModeSwitch);
+
+    if (alreadyPrinted && !stillSeparating) {
       const allowed = await userCanReprintGoodsIssue(facilityId, actor);
       if (!allowed) {
-        return res.status(403).json({
-          success: false,
-          message:
-            "This Goods Issue Note is already printed. Reprint requires permission.",
+        await transaction.rollback();
+        const full = await db.SaleFulfillment.findByPk(row.id, {
+          include: [{ model: db.SaleFulfillmentLine, as: "lines" }],
+        });
+        const [enriched] = await enrichFulfillments([full || row]);
+        return res.json({
+          success: true,
+          already_printed: true,
+          message: "Pack already printed",
+          results: enriched,
         });
       }
     }
@@ -5645,9 +5692,28 @@ exports.markFulfillmentPrinted = async (req, res) => {
     if (row.status === "pending") {
       row.status = "printed";
     }
-    row.printed_at = new Date();
-    row.updated_by = updated_by || row.updated_by;
-    await row.save();
+    row.printed_at = alreadyPrinted && stillSeparating
+      ? row.printed_at || new Date()
+      : new Date();
+    row.updated_by = actor || row.updated_by;
+    await row.save({ transaction });
+
+    if (stillSeparating) {
+      const released = await releaseSaleToWarehouse(workflow, {
+        updated_by: actor,
+        note: "Goods issue note printed — sent to warehouse",
+        transaction,
+      });
+      if (!released.ok && released.status !== 400) {
+        await transaction.rollback();
+        return res.status(released.status || 400).json({
+          success: false,
+          message: released.message,
+        });
+      }
+    }
+
+    await transaction.commit();
 
     const full = await db.SaleFulfillment.findByPk(row.id, {
       include: [{ model: db.SaleFulfillmentLine, as: "lines" }],
@@ -5655,10 +5721,12 @@ exports.markFulfillmentPrinted = async (req, res) => {
     const [enriched] = await enrichFulfillments([full]);
     return res.json({
       success: true,
-      message: "Pack marked as printed",
+      message: alreadyPrinted ? "Pack already printed" : "Pack marked as printed",
+      already_printed: alreadyPrinted,
       results: enriched,
     });
   } catch (err) {
+    await transaction.rollback();
     console.error("markFulfillmentPrinted:", err);
     return res.status(500).json({
       success: false,
