@@ -6299,7 +6299,7 @@ exports.createSale = async (req, res) => {
       },
     });
   } catch (err) {
-    await t.rollback();
+    await t.rollback().catch(() => {});
     console.error("createSale error:", err.message, err.stack);
     const isClientError =
       /Insufficient quantity|Invalid item|not found|required|limit reached|sales .+ limit|sales are stopped|credit limit|cannot be sold/i.test(

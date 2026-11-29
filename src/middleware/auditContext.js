@@ -56,7 +56,19 @@ function pickUser(req) {
  * Express middleware — best-effort JWT/body actor → MySQL session vars.
  * Safe to mount globally; never blocks the request on failure.
  */
+function isReadOnlyHotPath(req) {
+  const path = String(req.path || req.url || "");
+  return (
+    req.method === "GET" &&
+    (path.includes("login-hours-status") ||
+      path.includes("unread-count") ||
+      path === "/health" ||
+      path.startsWith("/health?"))
+  );
+}
+
 function auditContextMiddleware(req, res, next) {
+  if (isReadOnlyHotPath(req)) return next();
   const run = async () => {
     const userId = pickUser(req);
     const facilityId = pickFacility(req);

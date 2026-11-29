@@ -11,7 +11,6 @@ async function runClassificationForAllFacilities() {
     `
       SELECT id, business_name
       FROM business
-      WHERE IFNULL(LOWER(status), 'active') NOT IN ('inactive', 'disabled', 'deleted', '0')
     `,
     { type: db.sequelize.QueryTypes.SELECT },
   );

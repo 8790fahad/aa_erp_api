@@ -146,17 +146,40 @@ async function listNotifications({
   });
 }
 
+const UNREAD_CACHE_TTL_MS = 10000;
+const unreadCache = new Map();
+
+function unreadCacheKey(facilityId, userId) {
+  return `${String(facilityId)}:${String(userId)}`;
+}
+
+function invalidateUnreadCount(facilityId, userId) {
+  unreadCache.delete(unreadCacheKey(facilityId, userId));
+}
+
 async function unreadCount({ facilityId, userId } = {}) {
   if (!db.notifications) return 0;
   if (!facilityId || !userId) return 0;
 
-  return db.notifications.count({
+  const key = unreadCacheKey(facilityId, userId);
+  const hit = unreadCache.get(key);
+  if (hit && Date.now() < hit.expires) return hit.count;
+
+  const count = await db.notifications.count({
     where: {
       facility_id: String(facilityId),
       user_id: String(userId),
       read_at: null,
     },
   });
+  unreadCache.set(key, { count, expires: Date.now() + UNREAD_CACHE_TTL_MS });
+  if (unreadCache.size > 500) {
+    const now = Date.now();
+    for (const [cacheKey, entry] of unreadCache) {
+      if (!entry || now > entry.expires) unreadCache.delete(cacheKey);
+    }
+  }
+  return count;
 }
 
 async function markRead({ facilityId, userId, id } = {}) {
@@ -173,6 +196,7 @@ async function markRead({ facilityId, userId, id } = {}) {
       },
     },
   );
+  invalidateUnreadCount(facilityId, userId);
   return updated;
 }
 
@@ -189,6 +213,7 @@ async function markAllRead({ facilityId, userId } = {}) {
       },
     },
   );
+  invalidateUnreadCount(facilityId, userId);
   return updated;
 }
 

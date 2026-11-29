@@ -11195,6 +11195,9 @@ exports.updateLoginHoursSettings = async (req, res) => {
       }
     }
 
+    const { invalidateLoginHoursLookup } = require("../services/loginHours");
+    invalidateLoginHoursLookup(facilityId);
+
     const updatedBusiness = await db.sequelize.query(
       `SELECT
         b.id,
@@ -11294,22 +11297,14 @@ exports.getLoginHoursStatus = async (req, res) => {
       evaluateLoginHours,
       msUntilForcedLogout,
       userAllowsAfterHoursLogin,
+      getLoginHoursLookup,
     } = require("../services/loginHours");
 
-    const [business, staff] = await Promise.all([
-      db.business.findByPk(facilityId, {
-        attributes: [
-          "id",
-          "login_hours_enabled",
-          "login_opening_time",
-          "login_closing_time",
-          "login_hours_timezone",
-        ],
-      }),
-      db.users.findByPk(userId, {
-        attributes: ["id", "allow_after_hours_login", "facilityId"],
-      }),
-    ]);
+    const { business, staff } = await getLoginHoursLookup(
+      db,
+      facilityId,
+      userId,
+    );
 
     if (!business) {
       return res.status(404).json({
@@ -11318,9 +11313,10 @@ exports.getLoginHoursStatus = async (req, res) => {
       });
     }
 
-    const userRow = staff
-      ? staff.get({ plain: true })
-      : { id: userId, allow_after_hours_login: false };
+    const userRow = staff || {
+      id: userId,
+      allow_after_hours_login: false,
+    };
     const check = evaluateLoginHours(business, userRow);
     const msUntilLock = msUntilForcedLogout(business, userRow);
 

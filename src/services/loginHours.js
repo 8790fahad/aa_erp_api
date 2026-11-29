@@ -133,6 +133,68 @@ function msUntilForcedLogout(business, user, now = new Date()) {
   return Math.max(0, delta * 1000);
 }
 
+const LOOKUP_TTL_MS = Math.max(
+  5000,
+  parseInt(process.env.LOGIN_HOURS_CACHE_MS, 10) || 30000,
+);
+const lookupCache = new Map();
+
+function loginHoursCacheKey(facilityId, userId) {
+  return `${String(facilityId || "")}:${String(userId || "")}`;
+}
+
+function pruneLoginHoursCache() {
+  if (lookupCache.size < 400) return;
+  const now = Date.now();
+  for (const [key, hit] of lookupCache) {
+    if (!hit || now > hit.expires) lookupCache.delete(key);
+  }
+}
+
+function invalidateLoginHoursLookup(facilityId, userId = null) {
+  if (facilityId && userId) {
+    lookupCache.delete(loginHoursCacheKey(facilityId, userId));
+    return;
+  }
+  if (!facilityId) {
+    lookupCache.clear();
+    return;
+  }
+  const prefix = `${String(facilityId)}:`;
+  for (const key of lookupCache.keys()) {
+    if (key.startsWith(prefix)) lookupCache.delete(key);
+  }
+}
+
+async function getLoginHoursLookup(db, facilityId, userId) {
+  const key = loginHoursCacheKey(facilityId, userId);
+  const hit = lookupCache.get(key);
+  if (hit && Date.now() < hit.expires) return hit.value;
+
+  const [business, staff] = await Promise.all([
+    db.business.findByPk(facilityId, {
+      attributes: [
+        "id",
+        "login_hours_enabled",
+        "login_opening_time",
+        "login_closing_time",
+        "login_hours_timezone",
+      ],
+    }),
+    db.users.findByPk(userId, {
+      attributes: ["id", "allow_after_hours_login", "facilityId"],
+    }),
+  ]);
+
+  const value = {
+    business: business ? business.get({ plain: true }) : null,
+    staff: staff ? staff.get({ plain: true }) : null,
+  };
+  lookupCache.set(key, { value, expires: Date.now() + LOOKUP_TTL_MS });
+  pruneLoginHoursCache();
+  return value;
+}
+
 async function assertUserCanLoginNow(db, userRow, now = new Date()) {
   const facilityId = userRow?.facilityId;
   if (!facilityId || !db?.business) {
@@ -163,4 +225,6 @@ module.exports = {
   assertUserCanLoginNow,
   userAllowsAfterHoursLogin,
   msUntilForcedLogout,
+  getLoginHoursLookup,
+  invalidateLoginHoursLookup,
 };

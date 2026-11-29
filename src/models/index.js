@@ -22,11 +22,17 @@ const config = {
     charset: "utf8mb4",
     collate: "utf8mb4_unicode_ci",
   },
+  // Default Sequelize logging dumps every SQL line to stdout and rotated
+  // 11MB files ~hourly. Off unless SQL_LOGGING=true or NODE_ENV=development.
+  logging:
+    process.env.SQL_LOGGING === "true" || process.env.NODE_ENV === "development"
+      ? console.log
+      : false,
   pool: {
-    max: 5,
-    min: 0,
-    acquire: 30000,
-    idle: 10000,
+    max: Math.max(5, parseInt(process.env.DB_POOL_MAX, 10) || 20),
+    min: Math.max(0, parseInt(process.env.DB_POOL_MIN, 10) || 2),
+    acquire: Math.max(10000, parseInt(process.env.DB_POOL_ACQUIRE, 10) || 60000),
+    idle: Math.max(1000, parseInt(process.env.DB_POOL_IDLE, 10) || 10000),
   },
   hooks: {
     afterConnect: async (connection) => {
