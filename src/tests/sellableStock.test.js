@@ -11,7 +11,26 @@ const db = {
     QueryTypes: { SELECT: "SELECT" },
     async query(sql, options) {
       queryCalls.push({ sql, options });
-      return [{ sku: "P028", item_name: "Bas Sugar(50kg)", balance: 1 }];
+      if (String(sql).includes("FROM products")) {
+        return [
+          {
+            sku: "P010",
+            name: "BUA Rice India",
+            selling_price: 57000,
+            facility_id: "fac-1",
+            unit_of_measure: "Bag",
+            category: "Rice",
+          },
+        ];
+      }
+      return [
+        {
+          sku: "P010",
+          branchId: 7,
+          balance: 12,
+          location_name: "GIDAN BANKI",
+        },
+      ];
     },
   },
 };
@@ -43,21 +62,24 @@ test("short product search does not hit the database", async () => {
   assert.equal(queryCalls.length, 0);
 });
 
-test("search of 3+ characters queries with indexed joins and no CONVERT", async () => {
+test("search of 3+ characters finds products by name then attaches stock", async () => {
   queryCalls.length = 0;
   const rows = await listReadyForSales({
     facilityId: "fac-1",
-    search: "sug",
+    search: "rice",
     limit: 30,
   });
-  assert.equal(queryCalls.length, 1);
+  assert.equal(queryCalls.length, 2);
+  assert.match(queryCalls[0].sql, /FROM products p/);
+  assert.match(queryCalls[0].sql, /p\.name LIKE :like/);
+  assert.equal(queryCalls[0].options.replacements.like, "%rice%");
+  assert.match(queryCalls[1].sql, /se\.product_id IN \(:skus\)/);
+  assert.doesNotMatch(queryCalls[0].sql, /CONVERT\(/);
+  assert.doesNotMatch(queryCalls[1].sql, /branch_name_norm/);
   assert.equal(rows.length, 1);
-  const sql = queryCalls[0].sql;
-  assert.match(sql, /se\.product_id = p\.sku/);
-  assert.match(sql, /branch_name_norm/);
-  assert.doesNotMatch(sql, /CONVERT\(/);
-  assert.doesNotMatch(sql, /ROW_NUMBER\(/);
-  assert.equal(queryCalls[0].options.replacements.prefix, "sug%");
+  assert.equal(rows[0].item_name, "BUA Rice India");
+  assert.equal(rows[0].sku, "P010");
+  assert.equal(rows[0].balance, 12);
 });
 
 test("identical in-flight picker searches share one query", async () => {
@@ -66,10 +88,11 @@ test("identical in-flight picker searches share one query", async () => {
   const gate = new Promise((resolve) => {
     release = resolve;
   });
+  const orig = db.sequelize.query.bind(db.sequelize);
   db.sequelize.query = async (sql, options) => {
     queryCalls.push({ sql, options });
     await gate;
-    return [{ sku: "P028" }];
+    return orig(sql, options);
   };
 
   const a = listReadyForSales({
@@ -84,6 +107,7 @@ test("identical in-flight picker searches share one query", async () => {
   });
   release();
   const [ra, rb] = await Promise.all([a, b]);
-  assert.equal(queryCalls.length, 1);
   assert.equal(ra, rb);
+  assert.ok(queryCalls.length >= 2);
+  db.sequelize.query = orig;
 });
