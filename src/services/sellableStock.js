@@ -253,7 +253,9 @@ async function queryReadyForSales({
   const rowLimit =
     Number.isFinite(parsedLimit) && parsedLimit > 0
       ? Math.min(parsedLimit, 50)
-      : null;
+      : rawQ
+        ? 30
+        : null;
 
   if (rawQ) {
     const products = await queryMatchingProducts({

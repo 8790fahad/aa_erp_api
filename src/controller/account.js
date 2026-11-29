@@ -8938,6 +8938,11 @@ WHERE se.branch_name in ("Finished Good","Resalable") and p.item_type in ("Finis
 exports.getReadyForSalesItems = async (req, res) => {
   try {
     const { facilityId } = req.params;
+    const rawSearch = String(req.query.search || "").trim();
+    if (rawSearch && rawSearch.length < 3) {
+      return res.json({ success: true, results: [] });
+    }
+
     const {
       attachSalesLimitInfo,
       omitStoppedUnlessIncluded,
@@ -8964,8 +8969,8 @@ exports.getReadyForSalesItems = async (req, res) => {
     const results = await listReadyForSales({
       facilityId,
       allowSalesWithoutStock,
-      search: req.query.search,
-      limit: req.query.limit,
+      search: rawSearch,
+      limit: req.query.limit || (rawSearch ? 30 : undefined),
     });
 
     await attachSalesLimitInfo(results, facilityId);
