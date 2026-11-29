@@ -191,8 +191,6 @@ fakeModels.loaded = true;
 fakeModels.exports = db;
 require.cache[modelsPath] = fakeModels;
 
-delete require.cache[require.resolve("../controller/invoiceCorrection")];
-delete require.cache[require.resolve("../controller/saleWorkflow")];
 const { deleteInvoiceWithLedger } = require("../controller/invoiceCorrection");
 const {
   advanceSaleWorkflow,
