@@ -1,7 +1,7 @@
 "use strict";
 
 const db = require("../models");
-const { sqlEq, sqlCol } = require("../utils/sqlCollate");
+const { sqlAs } = require("../utils/sqlCollate");
 
 /** Store zones that count toward sellable / Make Sale stock (per branchId). */
 const SELLABLE_ZONES = [
@@ -16,18 +16,16 @@ const zoneListSql = () =>
 
 /** Zone filter that works before/without the generated branch_name_norm column. */
 const zonePred = (alias = "se") =>
-  `LOWER(TRIM(${sqlCol(`${alias}.branch_name`)})) IN (${zoneListSql()})`;
+  `LOWER(TRIM(${alias}.branch_name)) IN (${zoneListSql()})`;
 
-const facilityEq = (col) =>
-  `${sqlCol(col)} = CONVERT(:facilityId USING utf8mb4) COLLATE utf8mb4_general_ci`;
+const facilityEq = (col) => `${col} = :facilityId`;
 
-const skuEqParam = (col) =>
-  `${sqlCol(col)} = CONVERT(:sku USING utf8mb4) COLLATE utf8mb4_general_ci`;
+const skuEqParam = (col) => `${col} = :sku`;
 
-const skuInList = (col) => `${sqlCol(col)} IN (:skus)`;
+const skuInList = (col) => `${col} IN (:skus)`;
 
 const branchFacilityJoin = `ON b.id = se.branchId
-        AND (${sqlEq("b.facilityId", "se.facilityId")} OR b.facilityId IS NULL)`;
+        AND (${sqlAs("b.facilityId")} = se.facilityId OR b.facilityId IS NULL)`;
 
 const READY_CACHE_MS = 3000;
 const readyInflight = new Map();
@@ -75,8 +73,8 @@ async function getSellableQtyAtBranch({
            OR (
              EXISTS (
                SELECT 1 FROM products p
-                WHERE ${sqlEq("p.sku", "se.product_id")}
-                  AND ${sqlEq("p.facility_id", "se.facilityId")}
+                WHERE ${sqlAs("p.sku")} = se.product_id
+                  AND ${sqlAs("p.facility_id")} = se.facilityId
                   AND p.item_type = 'By-Product'
              )
              AND (se.branchId = 0 OR se.branchId IS NULL)
@@ -188,7 +186,7 @@ async function queryMatchingProducts({ facilityId, rawQ, rowLimit }) {
        FROM products p
       WHERE ${facilityEq("p.facility_id")}
         AND p.status = 'Active'
-        AND (${sqlCol("p.sku")} LIKE :prefix OR ${sqlCol("p.sku")} LIKE :like OR ${sqlCol("p.name")} LIKE :like)
+        AND (p.sku LIKE :prefix OR p.sku LIKE :like OR p.name LIKE :like)
       ORDER BY p.name
       ${limitSql}`,
     {
@@ -332,9 +330,9 @@ async function queryReadyForSales({
       ) AS id
     FROM store_entries se
     INNER JOIN products p
-      ON ${facilityEq("p.facility_id")}
+      ON ${sqlAs("p.facility_id")} = se.facilityId
      AND p.status = 'Active'
-     AND ${sqlEq("p.sku", "se.product_id")}
+     AND ${sqlAs("p.sku")} = se.product_id
     LEFT JOIN product_multipliers pm ON se.multiplier_id = pm.id
     LEFT JOIN branches b
       ${branchFacilityJoin}

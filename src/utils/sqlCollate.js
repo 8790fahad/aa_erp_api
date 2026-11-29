@@ -5,4 +5,8 @@ const sqlEq = (a, b) =>
 const sqlCol = (expr) =>
   `CONVERT(${expr} USING utf8mb4) COLLATE utf8mb4_general_ci`;
 
-module.exports = { sqlEq, sqlCol };
+/** Cast the small/non-indexed side so the other column can still use an index. */
+const sqlAs = (expr) =>
+  `CONVERT(${expr} USING utf8mb4) COLLATE utf8mb4_general_ci`;
+
+module.exports = { sqlEq, sqlCol, sqlAs };
