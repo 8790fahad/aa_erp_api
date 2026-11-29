@@ -3,13 +3,9 @@
 const { v4: uuidv4 } = require("uuid");
 const moment = require("moment");
 const db = require("../models");
+const inventoryCtrl = require("./inventory");
 const { STORE_ENTRY_TYPE } = require("../constants/storeEntryTypes");
 const { snapPurchaseUnitCost } = require("../utils/purchaseUnitCost");
-const {
-  remainingInboundLayers,
-  takeFromLayers,
-  snapLayerTakes,
-} = require("../utils/transferLayerCost");
 const { notifyWorkflowPosting, WORKFLOW_NEXT } = require("../services/workflowMail");
 
 /**
@@ -24,10 +20,9 @@ const { notifyWorkflowPosting, WORKFLOW_NEXT } = require("../services/workflowMa
  * Inventory model
  *   The transfer takes sellable items (Finished Good / Resalable / By-Product)
  *   from the source branch and drops them into the destination branch.
- *   At approval we write store_entries per source lot:
+ *   At approval we write two store_entries per line:
  *     - qty_out @ source_branch_id     (branch_name='for sales')
  *     - qty_in  @ destination_branch_id (branch_name='for sales')
- *   Each lot keeps its own cost. Mixed ₦17,500 and ₦18,000 stay two costs.
  *   The pending state never touches store_entries.
  */
 
@@ -167,55 +162,41 @@ async function resolveExpiryForTransfer({
   return null;
 }
 
+function valuationMethodKey(invEvM) {
+  return inventoryCtrl.mapValuationMethodKey
+    ? inventoryCtrl.mapValuationMethodKey(invEvM)
+    : invEvM === "Weighted Average Cost"
+      ? "WAC"
+      : invEvM;
+}
+
 /**
- * Remaining lots at the source store, each with the cost actually sitting
- * on that stock. A transfer copies those costs. It does not average ₦17,500
- * and ₦18,000 into ₦17,696.
+ * Full unit cost for a transfer. Valuation returns the cost after VAT,
+ * and the stock report shows whatever is saved, so the VAT is put back
+ * into the cost and is not stored separately (that would take it off again).
  */
-async function sourceLayersForTransfer({
+async function resolveUnitCostForTransfer({
   sku,
   facilityId,
-  branchId,
-  transaction,
+  methodKey,
+  expiry = null,
+  batchId = null,
+  transaction = null,
 }) {
-  const parsedBranchId = parseInt(branchId, 10);
-  const branchFilter =
-    Number.isInteger(parsedBranchId) && parsedBranchId > 0
-      ? `AND (
-           se.branchId = :branchId
-           OR (
-             EXISTS (
-               SELECT 1 FROM products p
-                WHERE ${skuEq("p.sku", "se.product_id")}
-                  AND ${skuEq("p.facility_id", "se.facilityId")}
-                  AND p.item_type = 'By-Product'
-             )
-             AND (se.branchId = 0 OR se.branchId IS NULL)
-           )
-         )`
-      : "";
-  const zoneList = SELLABLE_ZONES.map((z) => `'${z}'`).join(", ");
-  const rows = await db.sequelize.query(
-    `SELECT se.qty_in, se.qty_out, se.cost_price, se.expiry_date
-       FROM store_entries se
-      WHERE se.product_id = :sku
-        AND se.facilityId = :facilityId
-        AND LOWER(TRIM(se.branch_name)) IN (${zoneList})
-        ${branchFilter}
-      ORDER BY se.receive_date ASC, se.id ASC`,
-    {
-      replacements: {
-        sku,
-        facilityId,
-        ...(Number.isInteger(parsedBranchId) && parsedBranchId > 0
-          ? { branchId: parsedBranchId }
-          : {}),
-      },
-      type: db.sequelize.QueryTypes.SELECT,
-      transaction,
-    },
+  const quote = await inventoryCtrl.getCurrentUnitCost(
+    sku,
+    facilityId,
+    methodKey,
+    methodKey === "BATCH"
+      ? { expiry, batchId, transaction }
+      : { transaction },
   );
-  return remainingInboundLayers(rows);
+  const valuedNet = Number(quote?.calculatedCostPrice) || 0;
+  const valuedVat = Number(quote?.vatPerUnit) || 0;
+  if (valuedVat > 0) {
+    return Number((valuedNet + valuedVat).toFixed(2));
+  }
+  return valuedNet;
 }
 
 // ---------------------------------------------------------------------------
@@ -722,8 +703,15 @@ exports.approveGoodsTransfer = async (req, res) => {
     const approverName = approvedByName || userDisplayName(req.user) || null;
     const referenceNo = `GT-${transfer.transfer_no}`;
 
+    const business = await db.business.findOne({
+      where: { id: facilityId },
+      attributes: ["inv_ev_m"],
+      raw: true,
+      transaction: t,
+    });
+    const methodKey = valuationMethodKey(business?.inv_ev_m);
+
     // Move stock per item: qty_out @ source, qty_in @ destination.
-    // Each source lot keeps its own cost at the destination.
     for (const line of items) {
       const sku = line.product_id;
       const qty = effectiveQtyByLineId[String(line.id)];
@@ -744,35 +732,18 @@ exports.approveGoodsTransfer = async (req, res) => {
         transaction: t,
       });
 
-      const sourceLayers = await sourceLayersForTransfer({
-        sku,
-        facilityId,
-        branchId: transfer.source_branch_id,
-        transaction: t,
-      });
-      let { takes, short } = takeFromLayers(
-        sourceLayers,
-        qty,
-        expiryDate || line.expiry_date,
+      const cost = snapPurchaseUnitCost(
+        await resolveUnitCostForTransfer({
+          sku,
+          facilityId,
+          methodKey,
+          expiry: expiryDate || line.expiry_date,
+          batchId: line.batch_id || line.batch_no,
+          transaction: t,
+        }),
+        product?.cost_price,
       );
-      takes = snapLayerTakes(takes, product?.cost_price);
-      if (short > 0.0001) {
-        const fallback = snapPurchaseUnitCost(0, product?.cost_price);
-        if (!(fallback > 0)) {
-          await t.rollback();
-          return res.status(400).json({
-            success: false,
-            message: `Could not determine inventory valuation cost for ${line.item_name || sku}. Ensure stock has been received with a cost price.`,
-          });
-        }
-        takes.push({
-          qty: short,
-          cost: fallback,
-          expiry: expiryDate,
-        });
-        short = 0;
-      }
-      if (!takes.length || takes.some((take) => !(take.cost > 0))) {
+      if (cost <= 0) {
         await t.rollback();
         return res.status(400).json({
           success: false,
@@ -780,14 +751,14 @@ exports.approveGoodsTransfer = async (req, res) => {
         });
       }
 
-      const documentCost = takes[0].cost;
       const sell =
         line.selling_price != null && parseFloat(line.selling_price) > 0
           ? parseFloat(line.selling_price)
-          : parseFloat(product?.selling_price) || documentCost;
+          : parseFloat(product?.selling_price) || cost;
 
+      // Persist approved qty, valuation-derived cost, and resolved expiry.
       line.quantity = qty;
-      line.cost_price = documentCost;
+      line.cost_price = cost;
       if (!line.selling_price || parseFloat(line.selling_price) <= 0) {
         line.selling_price = sell;
       }
@@ -796,56 +767,53 @@ exports.approveGoodsTransfer = async (req, res) => {
       }
       await line.save({ transaction: t });
 
-      for (const take of takes) {
-        const lotExpiry = take.expiry || expiryDate;
-        await db.StoreEntry.create(
-          {
-            receive_date: approvalDate,
-            reference_number: referenceNo,
-            product_id: sku,
-            qty_in: 0,
-            qty_out: take.qty,
-            cost_price: take.cost,
-            vat_amount: 0,
-            selling_price: sell,
-            expiry_date: lotExpiry,
-            branch_name: ZONE,
-            branchId: transfer.source_branch_id,
-            source: "Branch Transfer",
-            destination: "Branch Transfer",
-            inserted_by: approver || "system",
-            facilityId,
-            status: "approved",
-            type: STORE_ENTRY_TYPE.TRANSFER,
-            supplier_code: line.supplier_code || sku,
-          },
-          { transaction: t }
-        );
+      await db.StoreEntry.create(
+        {
+          receive_date: approvalDate,
+          reference_number: referenceNo,
+          product_id: sku,
+          qty_in: 0,
+          qty_out: qty,
+          cost_price: cost,
+          vat_amount: 0,
+          selling_price: sell,
+          expiry_date: expiryDate,
+          branch_name: ZONE,
+          branchId: transfer.source_branch_id,
+          source: "Branch Transfer",
+          destination: "Branch Transfer",
+          inserted_by: approver || "system",
+          facilityId,
+          status: "approved",
+          type: STORE_ENTRY_TYPE.TRANSFER,
+          supplier_code: line.supplier_code || sku,
+        },
+        { transaction: t }
+      );
 
-        await db.StoreEntry.create(
-          {
-            receive_date: approvalDate,
-            reference_number: referenceNo,
-            product_id: sku,
-            qty_in: take.qty,
-            qty_out: 0,
-            cost_price: take.cost,
-            vat_amount: 0,
-            selling_price: sell,
-            expiry_date: lotExpiry,
-            branch_name: ZONE,
-            branchId: transfer.destination_branch_id,
-            source: "Branch Transfer",
-            destination: "Branch Transfer",
-            inserted_by: approver || "system",
-            facilityId,
-            status: "approved",
-            type: STORE_ENTRY_TYPE.TRANSFER,
-            supplier_code: line.supplier_code || sku,
-          },
-          { transaction: t }
-        );
-      }
+      await db.StoreEntry.create(
+        {
+          receive_date: approvalDate,
+          reference_number: referenceNo,
+          product_id: sku,
+          qty_in: qty,
+          qty_out: 0,
+          cost_price: cost,
+          vat_amount: 0,
+          selling_price: sell,
+          expiry_date: expiryDate,
+          branch_name: ZONE,
+          branchId: transfer.destination_branch_id,
+          source: "Branch Transfer",
+          destination: "Branch Transfer",
+          inserted_by: approver || "system",
+          facilityId,
+          status: "approved",
+          type: STORE_ENTRY_TYPE.TRANSFER,
+          supplier_code: line.supplier_code || sku,
+        },
+        { transaction: t }
+      );
     }
 
     transfer.status = "approved";

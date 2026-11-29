@@ -33,7 +33,7 @@ function isBatchValuationMethod(method) {
   return raw === "BATCH" || raw === "BATCH BY BATCH" || raw === "SPECIFIC";
 }
 
-/** Purchase price snaps VAT-split leftovers to the product card. Batch cost only rounds kobo. */
+/** Purchase price cleans kobo. Batch cost keeps the figure stored on the receipt. */
 function usesPurchasePrice(mode) {
   const raw = String(mode || "PURCHASE")
     .trim()
@@ -47,11 +47,8 @@ function usesPurchasePrice(mode) {
   );
 }
 
-function unitCostForReport(layerCost, listCost, usePurchasePrice = true) {
-  if (usePurchasePrice) {
-    return snapPurchaseUnitCost(layerCost, listCost);
-  }
-  return snapPurchaseUnitCost(layerCost, 0);
+function unitCostForReport(layerCost, listCost) {
+  return snapPurchaseUnitCost(layerCost, listCost);
 }
 
 function batchRefLabel(value) {

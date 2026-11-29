@@ -13,7 +13,6 @@ const {
 const { getBalance } = require("./supplier");
 const { STORE_ENTRY_TYPE } = require("../constants/storeEntryTypes");
 const { parseQty, parseAmount } = require("../utils/parseAmount");
-const { snapPurchaseUnitCost } = require("../utils/purchaseUnitCost");
 // Helper functions for number generation (assuming these exist in your system)
 async function numberGenerator(
   { query_type = "", facilityId = "" },
@@ -260,17 +259,10 @@ exports.generateGoodReceive = async (req, res) => {
     for (const item of items) {
       const receivedQuantity =
         parseQty(item.receivedQuantity) || parseQty(item.quantity);
-      const productForCost = await db.Product.findOne({
-        where: { sku: item.item_code, facility_id: facilityId },
-        attributes: ["cost_price"],
-        transaction,
-      });
-      const unitCost = snapPurchaseUnitCost(
+      const unitCost =
         parseAmount(item.averageCostPerUom) ||
-          parseAmount(item.est_cost) ||
-          0,
-        productForCost?.cost_price,
-      );
+        parseAmount(item.est_cost) ||
+        0;
       const additionalCost = parseAmount(item.additionalCostValue) || 0;
       const itemTotal = receivedQuantity * unitCost + additionalCost;
 

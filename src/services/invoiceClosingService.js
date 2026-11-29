@@ -80,14 +80,14 @@ async function reversedStockPrice({
     // Keep the VAT inside the cost. A separate vat_amount is taken off again
     // when this return is valued, which is what made reversed stock cheaper.
     return {
-      cost_price: atPurchasePrice(gross),
+      cost_price: Number(gross.toFixed(2)),
       vat_amount: 0,
     };
   }
 
   if (vatPer > 0 && !vatAlreadyInside) {
     return {
-      cost_price: atPurchasePrice(unit + vatPer),
+      cost_price: Number((unit + vatPer).toFixed(2)),
       vat_amount: 0,
     };
   }

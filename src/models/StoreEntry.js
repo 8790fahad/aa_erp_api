@@ -1,30 +1,6 @@
 "use strict";
 
 const { Model } = require("sequelize");
-const { snapPurchaseUnitCost } = require("../utils/purchaseUnitCost");
-
-async function snapStoredUnitCost(entry, options) {
-  const cost = Number(entry.cost_price);
-  if (!(cost > 0)) return;
-  const sku = entry.product_id;
-  const facilityId = entry.facilityId;
-  if (!sku || !facilityId) return;
-  const Product = entry.sequelize?.models?.Product;
-  if (!Product) return;
-  try {
-    const product = await Product.findOne({
-      where: { sku, facility_id: facilityId },
-      attributes: ["cost_price"],
-      ...(options?.transaction ? { transaction: options.transaction } : {}),
-    });
-    const snapped = snapPurchaseUnitCost(cost, product?.cost_price);
-    if (Number.isFinite(snapped) && Math.abs(snapped - cost) > 0.001) {
-      entry.cost_price = snapped;
-    }
-  } catch (_err) {
-    // Do not block a stock movement if the product card cannot be read.
-  }
-}
 
 module.exports = (sequelize, DataTypes) => {
   class StoreEntry extends Model {
@@ -172,8 +148,6 @@ module.exports = (sequelize, DataTypes) => {
       hooks: {
         // sales_dep is a DB VIEW, not a writable table.
         // Inventory movement is already persisted via store_entries rows.
-        beforeCreate: snapStoredUnitCost,
-        beforeUpdate: snapStoredUnitCost,
         afterCreate: async () => {},
       },
     }
