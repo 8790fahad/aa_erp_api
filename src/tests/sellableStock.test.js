@@ -71,10 +71,10 @@ test("search of 3+ characters finds products by name then attaches stock", async
   });
   assert.equal(queryCalls.length, 2);
   assert.match(queryCalls[0].sql, /FROM products p/);
-  assert.match(queryCalls[0].sql, /p\.name LIKE :like/);
+  assert.match(queryCalls[0].sql, /p\.name USING utf8mb4\) COLLATE utf8mb4_general_ci LIKE :like/);
   assert.equal(queryCalls[0].options.replacements.like, "%rice%");
-  assert.match(queryCalls[1].sql, /se\.product_id IN \(:skus\)/);
-  assert.doesNotMatch(queryCalls[0].sql, /CONVERT\(/);
+  assert.match(queryCalls[1].sql, /IN \(:skus\)/);
+  assert.match(queryCalls[1].sql, /COLLATE utf8mb4_general_ci/);
   assert.doesNotMatch(queryCalls[1].sql, /branch_name_norm/);
   assert.equal(rows.length, 1);
   assert.equal(rows[0].item_name, "BUA Rice India");

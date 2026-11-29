@@ -1,6 +1,7 @@
 "use strict";
 
 const db = require("../models");
+const { sqlEq, sqlCol } = require("../utils/sqlCollate");
 
 /** Store zones that count toward sellable / Make Sale stock (per branchId). */
 const SELLABLE_ZONES = [
@@ -15,7 +16,18 @@ const zoneListSql = () =>
 
 /** Zone filter that works before/without the generated branch_name_norm column. */
 const zonePred = (alias = "se") =>
-  `LOWER(TRIM(${alias}.branch_name)) IN (${zoneListSql()})`;
+  `LOWER(TRIM(${sqlCol(`${alias}.branch_name`)})) IN (${zoneListSql()})`;
+
+const facilityEq = (col) =>
+  `${sqlCol(col)} = CONVERT(:facilityId USING utf8mb4) COLLATE utf8mb4_general_ci`;
+
+const skuEqParam = (col) =>
+  `${sqlCol(col)} = CONVERT(:sku USING utf8mb4) COLLATE utf8mb4_general_ci`;
+
+const skuInList = (col) => `${sqlCol(col)} IN (:skus)`;
+
+const branchFacilityJoin = `ON b.id = se.branchId
+        AND (${sqlEq("b.facilityId", "se.facilityId")} OR b.facilityId IS NULL)`;
 
 const READY_CACHE_MS = 3000;
 const readyInflight = new Map();
@@ -63,8 +75,8 @@ async function getSellableQtyAtBranch({
            OR (
              EXISTS (
                SELECT 1 FROM products p
-                WHERE p.sku = se.product_id
-                  AND p.facility_id = se.facilityId
+                WHERE ${sqlEq("p.sku", "se.product_id")}
+                  AND ${sqlEq("p.facility_id", "se.facilityId")}
                   AND p.item_type = 'By-Product'
              )
              AND (se.branchId = 0 OR se.branchId IS NULL)
@@ -75,8 +87,8 @@ async function getSellableQtyAtBranch({
   const rows = await db.sequelize.query(
     `SELECT IFNULL(SUM(se.qty_in) - SUM(se.qty_out), 0) AS balance
        FROM store_entries se
-      WHERE se.product_id = :sku
-        AND se.facilityId = :facilityId
+      WHERE ${skuEqParam("se.product_id")}
+        AND ${facilityEq("se.facilityId")}
         AND ${zonePred("se")}
         ${branchFilter}`,
     {
@@ -104,10 +116,9 @@ async function listSellableBranchesForSku({ sku, facilityId, transaction }) {
             MAX(b.branch_name) AS branch_name
        FROM store_entries se
        LEFT JOIN branches b
-         ON b.id = se.branchId
-        AND (b.facilityId = se.facilityId OR b.facilityId IS NULL)
-      WHERE se.product_id = :sku
-        AND se.facilityId = :facilityId
+         ${branchFacilityJoin}
+      WHERE ${skuEqParam("se.product_id")}
+        AND ${facilityEq("se.facilityId")}
         AND ${zonePred("se")}
         AND se.branchId IS NOT NULL
         AND se.branchId > 0
@@ -175,9 +186,9 @@ async function queryMatchingProducts({ facilityId, rawQ, rowLimit }) {
         p.monthly_sales_limit,
         p.sales_stopped
        FROM products p
-      WHERE p.facility_id = :facilityId
+      WHERE ${facilityEq("p.facility_id")}
         AND p.status = 'Active'
-        AND (p.sku LIKE :prefix OR p.sku LIKE :like OR p.name LIKE :like)
+        AND (${sqlCol("p.sku")} LIKE :prefix OR ${sqlCol("p.sku")} LIKE :like OR ${sqlCol("p.name")} LIKE :like)
       ORDER BY p.name
       ${limitSql}`,
     {
@@ -210,10 +221,9 @@ async function queryStockForSkus({
        FROM store_entries se
        LEFT JOIN product_multipliers pm ON se.multiplier_id = pm.id
        LEFT JOIN branches b
-         ON b.id = se.branchId
-        AND (b.facilityId = se.facilityId OR b.facilityId IS NULL)
-      WHERE se.facilityId = :facilityId
-        AND se.product_id IN (:skus)
+         ${branchFacilityJoin}
+      WHERE ${facilityEq("se.facilityId")}
+        AND ${skuInList("se.product_id")}
         AND ${zonePred("se")}
         AND se.branchId IS NOT NULL
         AND se.branchId > 0
@@ -322,14 +332,13 @@ async function queryReadyForSales({
       ) AS id
     FROM store_entries se
     INNER JOIN products p
-      ON p.facility_id = :facilityId
+      ON ${facilityEq("p.facility_id")}
      AND p.status = 'Active'
-     AND p.sku = se.product_id
+     AND ${sqlEq("p.sku", "se.product_id")}
     LEFT JOIN product_multipliers pm ON se.multiplier_id = pm.id
     LEFT JOIN branches b
-      ON b.id = se.branchId
-     AND (b.facilityId = se.facilityId OR b.facilityId IS NULL)
-    WHERE se.facilityId = :facilityId
+      ${branchFacilityJoin}
+    WHERE ${facilityEq("se.facilityId")}
       AND ${zonePred("se")}
       AND se.branchId IS NOT NULL
       AND se.branchId > 0
@@ -405,8 +414,8 @@ async function getSellableQtyMap({ facilityId, skus, transaction }) {
             se.branchId AS branchId,
             IFNULL(SUM(se.qty_in) - SUM(se.qty_out), 0) AS balance
        FROM store_entries se
-      WHERE se.product_id IN (:skus)
-        AND se.facilityId = :facilityId
+      WHERE ${skuInList("se.product_id")}
+        AND ${facilityEq("se.facilityId")}
         AND ${zonePred("se")}
         AND se.branchId IS NOT NULL
         AND se.branchId > 0
