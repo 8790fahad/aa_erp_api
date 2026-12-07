@@ -97,8 +97,8 @@ module.exports = (sequelize, DataTypes) => {
     {
       tableName: "bonuses",
       timestamps: true,
-      charset: "latin1",
-      collate: "latin1_swedish_ci",
+      charset: "utf8mb4",
+      collate: "utf8mb4_unicode_ci",
       indexes: [
         {
           fields: ["facilityId"],

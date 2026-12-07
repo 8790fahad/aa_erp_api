@@ -14,14 +14,17 @@ const formatNaira = (amount) =>
     maximumFractionDigits: 2,
   })}`;
 
-function agingTable(aging) {
-  const rows = [
-    ["Current", aging?.current],
-    ["1–30 days", aging?.["1_30"]],
-    ["31–60 days", aging?.["31_60"]],
-    ["61–90 days", aging?.["61_90"]],
-    ["90+ days", aging?.["90_plus"]],
-  ];
+function agingTable(aging, buckets) {
+  const rows =
+    Array.isArray(buckets) && buckets.length
+      ? buckets.map((bucket) => [bucket.label, aging?.[bucket.key]])
+      : [
+          ["Current", aging?.current],
+          ["1–30 days", aging?.["1_30"]],
+          ["31–60 days", aging?.["31_60"]],
+          ["61–90 days", aging?.["61_90"]],
+          ["90+ days", aging?.["90_plus"]],
+        ];
   return rows
     .map(
       ([label, value]) =>
@@ -49,9 +52,9 @@ function buildEmailHtml(businessName, summary, asOf) {
         </tr>
       </table>
       <h3 style="font-size:14px;color:#1a2d5e;">Receivable aging</h3>
-      <table style="width:100%;border-collapse:collapse;font-size:13px;">${agingTable(summary.receivableAging)}</table>
+      <table style="width:100%;border-collapse:collapse;font-size:13px;">${agingTable(summary.receivableAging, summary.agingBuckets)}</table>
       <h3 style="font-size:14px;color:#1a2d5e;margin-top:20px;">Payable aging</h3>
-      <table style="width:100%;border-collapse:collapse;font-size:13px;">${agingTable(summary.payableAging)}</table>
+      <table style="width:100%;border-collapse:collapse;font-size:13px;">${agingTable(summary.payableAging, summary.payableAgingBuckets || summary.agingBuckets)}</table>
       <p style="font-size:12px;color:#9ca3af;margin-top:24px;">Sent automatically every Monday by AaErp.</p>
     </div>
   `;

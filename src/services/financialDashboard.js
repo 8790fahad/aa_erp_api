@@ -2,15 +2,17 @@ const moment = require("moment");
 const { QueryTypes } = require("sequelize");
 const { sqlEq, sqlCol } = require("../utils/sqlCollate");
 const {
-  revenueLineSql,
-  expenseLineSql,
-  stockMovementSql,
-  cogsJournalSql,
-  misplacedPlSql,
-} = require("../utils/plAmountSql");
-const {
-  fetchEnrichedSalesInvoices,
+  SALES_INVOICE_GL_SETTLEMENT_SUBQUERY,
+  SALES_INVOICE_AMOUNT_DUE_SQL,
 } = require("./salesInvoiceSettlement");
+const {
+  parseAgingPeriods,
+  parseAgingConfig,
+  emptyAgingMap,
+  buildAgingSelectSql,
+  mapAgingRow,
+  DEFAULT_AGING_PERIODS,
+} = require("../utils/agingPeriods");
 
 const EXPENSE_COLORS = [
   "#CC4D3D",
@@ -82,184 +84,181 @@ function isOperatingExpensesTypeSql(column = "ac.type") {
 }
 
 /**
- * Link GL → CoA by account_code (join key only).
- * Category uses account_nature: ASSET | LIABILITY | EQUITY | REVENUE | EXPENSE.
- * If CoA row is missing, fall back to account code root digit
- * (4 = REVENUE, 5 = EXPENSE) which matches this CoA scheme.
- */
-const COA_LEFT_JOIN = `
-  LEFT JOIN account_category ac
-    ON ${sqlEq("ac.code", "gl.account_code")}
-    AND ${sqlEq("ac.facility_id", "gl.facility_id")}
-`;
-
-/**
- * Profit and loss classification.
- *
- * This mirrors the Income Statement (accountingReports.classifySection) so the
- * dashboard and the report always agree. Only active leaf accounts count, an
- * explicit pl_line wins, and otherwise the chart type decides the section.
- *
- * The Income Statement classifies a leaf account by its note group (the parent
- * header), so `cls` carries the group's pl_line / type / nature, or the leaf's
- * own when it has no group.
- */
-const PL_CLASS_JOIN = `
-  LEFT JOIN (
-    SELECT
-      leaf.code AS code,
-      leaf.facility_id AS facility_id,
-      CASE WHEN grp.code IS NOT NULL THEN grp.pl_line ELSE leaf.pl_line END AS pl_line,
-      CASE WHEN grp.code IS NOT NULL THEN grp.type ELSE leaf.type END AS type,
-      CASE WHEN grp.code IS NOT NULL THEN grp.account_nature ELSE leaf.account_nature END AS account_nature
-    FROM account_category leaf
-    LEFT JOIN account_category grp
-      ON ${sqlEq("grp.code", "leaf.parent_code")}
-      AND ${sqlEq("grp.facility_id", "leaf.facility_id")}
-      AND grp.display = 0
-      AND grp.parent_code != '0'
-      AND grp.is_active = 1
-      AND grp.account_nature IN ('REVENUE', 'EXPENSE')
-    WHERE leaf.facility_id = :facilityId
-  ) cls
-    ON ${sqlEq("cls.code", "gl.account_code")}
-    AND ${sqlEq("cls.facility_id", "gl.facility_id")}
-`;
-const KNOWN_PL_LINES = `(
-  'turnover', 'other_income', 'cost_of_sales', 'admin_costs',
-  'finance', 'interest', 'tax', 'taxes', 'impairment'
-)`;
-
-const plLineKey = (alias) => normalizeTypeSql(`${alias}.pl_line`);
-const typeKey = (alias) => normalizeTypeSql(`${alias}.type`);
-
-/** Leaf accounts that appear as lines on the Income Statement. */
-function isReportedAccountSql(alias = "ac") {
-  return `(
-    ${alias}.display = 1
-    AND ${alias}.is_active = 1
-    AND ${alias}.account_nature IN ('REVENUE', 'EXPENSE')
-  )`;
-}
-
-/** Journal lines the Income Statement leaves out (stock movements, cost of sales posted to sales). */
-function keepLineSql(alias = "ac", gl = "gl") {
-  return `NOT (
-    ${stockMovementSql(gl)}
-    OR (
-      ${cogsJournalSql(gl)}
-      AND UPPER(IFNULL(${alias}.account_nature, '')) = 'REVENUE'
-    )
-  )`;
-}
-
-function isTurnoverAccountSql(alias = "ac") {
-  return `(
-    UPPER(${alias}.account_nature) = 'REVENUE'
-    AND (
-      ${plLineKey(alias)} = 'turnover'
-      OR (
-        ${plLineKey(alias)} NOT IN ${KNOWN_PL_LINES}
-        AND ${typeKey(alias)} LIKE '%operating%'
-        AND ${typeKey(alias)} NOT LIKE '%non_operating%'
-      )
-    )
-  )`;
-}
-
-function isOtherIncomeAccountSql(alias = "ac") {
-  return `(
-    UPPER(${alias}.account_nature) = 'REVENUE'
-    AND NOT ${isTurnoverAccountSql(alias)}
-    AND (
-      ${plLineKey(alias)} = 'other_income'
-      OR ${plLineKey(alias)} NOT IN ${KNOWN_PL_LINES}
-    )
-  )`;
-}
-
-function isCogsSql(alias = "ac") {
-  return `(
-    UPPER(${alias}.account_nature) = 'EXPENSE'
-    AND (
-      ${plLineKey(alias)} = 'cost_of_sales'
-      OR (
-        ${plLineKey(alias)} NOT IN ${KNOWN_PL_LINES}
-        AND ${typeKey(alias)} = 'cost_of_sales'
-      )
-    )
-  )`;
-}
-
-/**
- * SELECT columns shared by the period totals and the monthly trend.
- *   turnover      sales accounts, plus sales journals posted to other accounts
- *   other_income  non-operating income (added to revenue on the dashboard)
- *   cogs          cost of sales accounts, plus cost of sales posted elsewhere
- *   opex          every other expense (admin, impairment, finance, tax)
- */
-function plColumnsSql() {
-  const reported = isReportedAccountSql("ac");
-  const keep = keepLineSql("ac", "gl");
-  const misplaced = misplacedPlSql("gl", "ac");
-  return `
-    COALESCE(SUM(CASE WHEN ${reported} AND ${isTurnoverAccountSql("cls")} AND ${keep}
-      THEN gl.cr - gl.dr ELSE 0 END), 0) + ${misplaced.sales} AS turnover,
-    COALESCE(SUM(CASE WHEN ${reported} AND ${isOtherIncomeAccountSql("cls")} AND ${keep}
-      THEN gl.cr - gl.dr ELSE 0 END), 0) AS other_income,
-    COALESCE(SUM(CASE WHEN ${reported} AND ${isCogsSql("cls")} AND ${keep}
-      THEN gl.dr - gl.cr ELSE 0 END), 0) + ${misplaced.cogs} AS cogs,
-    COALESCE(SUM(CASE WHEN ${reported}
-      AND UPPER(cls.account_nature) = 'EXPENSE'
-      AND NOT ${isCogsSql("cls")}
-      AND ${keep}
-      THEN gl.dr - gl.cr ELSE 0 END), 0) AS opex
-  `;
-}
-
-/**
  * Dashboard summary. Every income account counts as Revenue (turnover plus other
  * income), so the cards read:
  *   Revenue − COGS = Gross Profit
  *   Gross Profit − Operating Expenses = Net Profit
  * Net Profit is the same figure as profit after tax on the Income Statement.
  */
+function roundMoney(value) {
+  return Math.round((parseFloat(value || 0) + Number.EPSILON) * 100) / 100;
+}
+
 function computePlFigures(row) {
-  const revenue =
-    parseFloat(row.turnover || 0) + parseFloat(row.other_income || 0);
-  const cogs = parseFloat(row.cogs || 0);
-  const operatingExpenses = parseFloat(row.opex || 0);
-  const grossProfit = revenue - cogs;
-  const netProfit = grossProfit - operatingExpenses;
+  const revenue = roundMoney(
+    parseFloat(row.turnover || 0) + parseFloat(row.other_income || 0),
+  );
+  const cogs = roundMoney(row.cogs);
+  const operatingExpenses = roundMoney(row.opex);
+  const grossProfit = roundMoney(revenue - cogs);
+  const netProfit = roundMoney(grossProfit - operatingExpenses);
   return {
     revenue,
     cogs,
     grossProfit,
     operatingExpenses,
     netProfit,
-    expenses: cogs + operatingExpenses,
+    expenses: roundMoney(cogs + operatingExpenses),
   };
 }
 
-async function fetchPeriodTotals(sequelize, facilityId, fromDate, toDate) {
+const KNOWN_PL_LINE_SET = new Set([
+  "turnover",
+  "other_income",
+  "cost_of_sales",
+  "admin_costs",
+  "finance",
+  "interest",
+  "tax",
+  "taxes",
+  "impairment",
+]);
+
+function normalizePlKey(value) {
+  return String(value || "")
+    .toLowerCase()
+    .replace(/-/g, "_")
+    .replace(/ /g, "_")
+    .replace(/__/g, "_");
+}
+
+function isTurnoverAccount(cls) {
+  if (String(cls.class_nature || "").toUpperCase() !== "REVENUE") return false;
+  const pl = normalizePlKey(cls.class_pl_line);
+  const type = normalizePlKey(cls.class_type);
+  if (pl === "turnover") return true;
+  return (
+    !KNOWN_PL_LINE_SET.has(pl) &&
+    type.includes("operating") &&
+    !type.includes("non_operating")
+  );
+}
+
+function isOtherIncomeAccount(cls) {
+  if (String(cls.class_nature || "").toUpperCase() !== "REVENUE") return false;
+  if (isTurnoverAccount(cls)) return false;
+  const pl = normalizePlKey(cls.class_pl_line);
+  return pl === "other_income" || !KNOWN_PL_LINE_SET.has(pl);
+}
+
+function isCogsAccount(cls) {
+  if (String(cls.class_nature || "").toUpperCase() !== "EXPENSE") return false;
+  const pl = normalizePlKey(cls.class_pl_line);
+  const type = normalizePlKey(cls.class_type);
+  return pl === "cost_of_sales" || (!KNOWN_PL_LINE_SET.has(pl) && type === "cost_of_sales");
+}
+
+async function fetchCoaClassMap(sequelize, facilityId) {
   const rows = await sequelize.query(
     `
-      SELECT ${plColumnsSql()}
+      SELECT
+        leaf.code AS code,
+        leaf.display AS display,
+        leaf.is_active AS is_active,
+        leaf.account_nature AS account_nature,
+        CASE WHEN grp.code IS NOT NULL THEN grp.pl_line ELSE leaf.pl_line END AS class_pl_line,
+        CASE WHEN grp.code IS NOT NULL THEN grp.type ELSE leaf.type END AS class_type,
+        CASE WHEN grp.code IS NOT NULL THEN grp.account_nature ELSE leaf.account_nature END AS class_nature
+      FROM account_category leaf
+      LEFT JOIN account_category grp
+        ON grp.code = leaf.parent_code
+        AND grp.facility_id = leaf.facility_id
+        AND grp.display = 0
+        AND grp.parent_code != '0'
+        AND grp.is_active = 1
+        AND grp.account_nature IN ('REVENUE', 'EXPENSE')
+      WHERE leaf.facility_id = :facilityId
+    `,
+    { replacements: { facilityId }, type: QueryTypes.SELECT },
+  );
+  const map = new Map();
+  for (const row of rows) {
+    map.set(String(row.code), row);
+  }
+  return map;
+}
+
+async function fetchGlPlAggregates(
+  sequelize,
+  facilityId,
+  fromDate,
+  toDate,
+  groupMonth = false,
+) {
+  const monthSelect = groupMonth
+    ? "DATE_FORMAT(gl.transaction_date, '%Y-%m') AS month_key,"
+    : "";
+  const monthGroup = groupMonth ? "month_key, " : "";
+  return sequelize.query(
+    `
+      SELECT
+        ${monthSelect}
+        gl.account_code,
+        gl.type,
+        CASE WHEN gl.transaction_description LIKE 'COGS [%' THEN 1 ELSE 0 END AS is_cogs_desc,
+        COALESCE(SUM(gl.dr), 0) AS dr,
+        COALESCE(SUM(gl.cr), 0) AS cr
       FROM general_ledger gl
-      ${COA_LEFT_JOIN}
-      ${PL_CLASS_JOIN}
       WHERE gl.facility_id = :facilityId
-        AND DATE(gl.transaction_date) BETWEEN DATE(:fromDate) AND DATE(:toDate)
-        AND IFNULL(gl.type, '') != 'opening_balance'
+        AND gl.transaction_date BETWEEN :fromDate AND :toDate
+        AND gl.type != 'opening_balance'
+      GROUP BY ${monthGroup}gl.account_code, gl.type, is_cogs_desc
     `,
     {
       replacements: { facilityId, fromDate, toDate },
       type: QueryTypes.SELECT,
     },
   );
+}
 
-  const pl = computePlFigures(rows[0] || {});
+function classifyGlAggregates(rows, coaMap) {
+  const totals = { turnover: 0, other_income: 0, cogs: 0, opex: 0 };
+  for (const row of rows) {
+    const ac = coaMap.get(String(row.account_code || "")) || {};
+    const type = String(row.type || "").toLowerCase();
+    const isCogsJournal = type === "expenses" && Number(row.is_cogs_desc) === 1;
+    const isStock = type === "inventory";
+    const isSalesJournal = type === "revenue";
+    const nature = String(ac.account_nature || "").toUpperCase();
+    const classNature = String(ac.class_nature || "").toUpperCase();
+    const reported =
+      Number(ac.display) === 1 &&
+      Number(ac.is_active) === 1 &&
+      (nature === "REVENUE" || nature === "EXPENSE");
+    const keep = !(isStock || (isCogsJournal && nature === "REVENUE"));
+    const dr = parseFloat(row.dr || 0);
+    const cr = parseFloat(row.cr || 0);
+    const cls = {
+      class_nature: ac.class_nature,
+      class_pl_line: ac.class_pl_line,
+      class_type: ac.class_type,
+    };
 
+    if (reported && isTurnoverAccount(cls) && keep) totals.turnover += cr - dr;
+    if (reported && isOtherIncomeAccount(cls) && keep) {
+      totals.other_income += cr - dr;
+    }
+    if (reported && isCogsAccount(cls) && keep) totals.cogs += dr - cr;
+    if (reported && classNature === "EXPENSE" && !isCogsAccount(cls) && keep) {
+      totals.opex += dr - cr;
+    }
+    if (isSalesJournal && nature !== "REVENUE") totals.turnover += cr - dr;
+    if (isCogsJournal && nature !== "EXPENSE") totals.cogs += dr - cr;
+  }
+  return totals;
+}
+
+function periodTotalsFromPl(pl) {
   return {
     totalRevenue: pl.revenue,
     totalIncome: pl.revenue,
@@ -271,41 +270,91 @@ async function fetchPeriodTotals(sequelize, facilityId, fromDate, toDate) {
   };
 }
 
-async function fetchCashInBank(sequelize, facilityId, asOfDate) {
-  // Cash from ASSET accounts (cash/bank subcategory) or GL bank lines
-  const rows = await sequelize.query(
+async function fetchPeriodTotals(sequelize, facilityId, fromDate, toDate, coaMap) {
+  const map = coaMap || (await fetchCoaClassMap(sequelize, facilityId));
+  const rows = await fetchGlPlAggregates(
+    sequelize,
+    facilityId,
+    fromDate,
+    toDate,
+    false,
+  );
+  return periodTotalsFromPl(computePlFigures(classifyGlAggregates(rows, map)));
+}
+
+async function fetchCashInBank(sequelize, facilityId, asOfDate, priorAsOfDate) {
+  // Resolve cash/bank heads from CoA (tiny), then hit GL with indexable
+  // type / account_code predicates instead of a function-wrapped CoA join.
+  const codeRows = await sequelize.query(
     `
-      SELECT COALESCE(SUM(gl.dr - gl.cr), 0) AS cash_balance
-      FROM general_ledger gl
-      ${COA_LEFT_JOIN}
-      WHERE gl.facility_id = :facilityId
-        AND DATE(gl.transaction_date) <= DATE(:asOfDate)
-        AND IFNULL(gl.type, '') != 'opening_balance'
+      SELECT code
+      FROM account_category
+      WHERE facility_id = :facilityId
+        AND UPPER(account_nature) = 'ASSET'
         AND (
-          LOWER(gl.type) = 'bank'
-          OR (
-            UPPER(ac.account_nature) = 'ASSET'
-            AND (
-              ${normalizeTypeSql("ac.type")} IN (
-                'cash_and_cash_equivalents',
-                'current_assets'
-              )
-              OR LOWER(IFNULL(ac.subcategory, '')) IN (
-                'bank',
-                'cash',
-                'cash_and_cash_equivalents'
-              )
-            )
+          ${normalizeTypeSql("type")} IN (
+            'cash_and_cash_equivalents',
+            'current_assets'
+          )
+          OR LOWER(IFNULL(subcategory, '')) IN (
+            'bank',
+            'cash',
+            'cash_and_cash_equivalents'
           )
         )
     `,
+    { replacements: { facilityId }, type: QueryTypes.SELECT },
+  );
+  const accountCodes = [
+    ...new Set(codeRows.map((row) => row.code).filter(Boolean)),
+  ];
+
+  const cashAccountUnion = accountCodes.length
+    ? `
+        UNION ALL
+        SELECT transaction_date, dr - cr AS amount
+        FROM general_ledger
+        WHERE facility_id = :facilityId
+          AND transaction_date <= :asOfDate
+          AND type != 'opening_balance'
+          AND type != 'bank'
+          AND account_code IN (:accountCodes)
+      `
+    : "";
+
+  const rows = await sequelize.query(
+    `
+      SELECT
+        COALESCE(SUM(CASE
+          WHEN transaction_date <= :asOfDate THEN amount ELSE 0
+        END), 0) AS cash_balance,
+        COALESCE(SUM(CASE
+          WHEN transaction_date <= :priorAsOfDate THEN amount ELSE 0
+        END), 0) AS prior_cash_balance
+      FROM (
+        SELECT transaction_date, dr - cr AS amount
+        FROM general_ledger
+        WHERE facility_id = :facilityId
+          AND type = 'bank'
+          AND transaction_date <= :asOfDate
+        ${cashAccountUnion}
+      ) cash_lines
+    `,
     {
-      replacements: { facilityId, asOfDate },
+      replacements: {
+        facilityId,
+        asOfDate,
+        priorAsOfDate,
+        ...(accountCodes.length ? { accountCodes } : {}),
+      },
       type: QueryTypes.SELECT,
     },
   );
 
-  return parseFloat(rows[0]?.cash_balance || 0);
+  return {
+    cashInBank: parseFloat(rows[0]?.cash_balance || 0),
+    priorCashInBank: parseFloat(rows[0]?.prior_cash_balance || 0),
+  };
 }
 
 function monthTrendBounds(fromDate, toDate) {
@@ -349,39 +398,40 @@ function buildMonthSeries(fromDate, toDate) {
   return months;
 }
 
-async function fetchProfitLossTrend(sequelize, facilityId, fromDate, toDate) {
+async function fetchProfitLossTrend(
+  sequelize,
+  facilityId,
+  fromDate,
+  toDate,
+  coaMap,
+) {
   const { start, end } = monthTrendBounds(fromDate, toDate);
   const trendFrom = start.format("YYYY-MM-DD");
   const trendTo = end.clone().endOf("month").format("YYYY-MM-DD");
-  const rows = await sequelize.query(
-    `
-      SELECT
-        DATE_FORMAT(gl.transaction_date, '%Y-%m') AS month_key,
-        ${plColumnsSql()}
-      FROM general_ledger gl
-      ${COA_LEFT_JOIN}
-      ${PL_CLASS_JOIN}
-      WHERE gl.facility_id = :facilityId
-        AND DATE(gl.transaction_date) BETWEEN DATE(:fromDate) AND DATE(:toDate)
-        AND IFNULL(gl.type, '') != 'opening_balance'
-      GROUP BY month_key
-      ORDER BY month_key ASC
-    `,
-    {
-      replacements: { facilityId, fromDate: trendFrom, toDate: trendTo },
-      type: QueryTypes.SELECT,
-    },
+  const map = coaMap || (await fetchCoaClassMap(sequelize, facilityId));
+  const rows = await fetchGlPlAggregates(
+    sequelize,
+    facilityId,
+    trendFrom,
+    trendTo,
+    true,
   );
 
   const spansYears = !start.isSame(end, "year");
+  const rowsByMonth = new Map();
+  for (const row of rows) {
+    const key = row.month_key;
+    if (!rowsByMonth.has(key)) rowsByMonth.set(key, []);
+    rowsByMonth.get(key).push(row);
+  }
   const byMonth = new Map(
-    rows.map((row) => {
-      const pl = computePlFigures(row);
-      const month = moment(row.month_key, "YYYY-MM");
+    [...rowsByMonth.entries()].map(([monthKey, monthRows]) => {
+      const pl = computePlFigures(classifyGlAggregates(monthRows, map));
+      const month = moment(monthKey, "YYYY-MM");
       return [
-        row.month_key,
+        monthKey,
         {
-          date: row.month_key,
+          date: monthKey,
           label: month.format(spansYears ? "MMM YY" : "MMM"),
           revenue: pl.revenue,
           income: pl.revenue,
@@ -427,7 +477,7 @@ async function fetchOperatingExpenseBreakdown(
       LEFT JOIN general_ledger gl
         ON ${sqlEq("gl.account_code", "ac.code")}
         AND ${sqlEq("gl.facility_id", "ac.facility_id")}
-        AND DATE(gl.transaction_date) BETWEEN DATE(:fromDate) AND DATE(:toDate)
+        AND gl.transaction_date BETWEEN :fromDate AND :toDate
         AND IFNULL(gl.type, '') != 'opening_balance'
       WHERE ac.facility_id = :facilityId
         AND IFNULL(ac.is_active, 1) = 1
@@ -463,7 +513,7 @@ async function fetchOperatingExpenseBreakdown(
           ON ${sqlEq("ac.code", "gl.account_code")}
           AND ${sqlEq("ac.facility_id", "gl.facility_id")}
         WHERE gl.facility_id = :facilityId
-          AND DATE(gl.transaction_date) BETWEEN DATE(:fromDate) AND DATE(:toDate)
+          AND gl.transaction_date BETWEEN :fromDate AND :toDate
           AND IFNULL(gl.type, '') != 'opening_balance'
           AND UPPER(ac.account_nature) = 'EXPENSE'
           AND IFNULL(ac.is_active, 1) = 1
@@ -532,6 +582,15 @@ function resolveSalesInvoiceStatus(
 async function fetchRecentActivity(sequelize, facilityId, limit = 5) {
   const rows = await sequelize.query(
     `
+      WITH recent AS (
+        SELECT
+          invoice_id, invoice_ref, ref_number, type, amount, description,
+          transaction_date, due_date, created_at, customerNo, facility_id
+        FROM invoices
+        WHERE facility_id = :facilityId
+        ORDER BY transaction_date DESC, invoice_id DESC
+        LIMIT :limit
+      )
       SELECT
         i.invoice_id,
         i.invoice_ref,
@@ -549,30 +608,27 @@ async function fetchRecentActivity(sequelize, facilityId, limit = 5) {
         COALESCE(se_tot.ar_outstanding, 0) AS ar_outstanding,
         COALESCE(se_tot.cash_settled, 0) AS cash_settled,
         COALESCE(se_tot.has_receivable_activity, 0) AS has_receivable_activity
-      FROM invoices i
+      FROM recent i
       LEFT JOIN customers c
         ON ${sqlEq("c.customerNo", "i.customerNo")} AND ${sqlEq("c.facilityId", "i.facility_id")}
       LEFT JOIN suppliersinfo sup
         ON ${sqlEq("sup.supplier_number", "i.ref_number")} AND ${sqlEq("sup.facilityId", "i.facility_id")}
       LEFT JOIN (
         SELECT
-          reference_number AS invoice_ref,
-          facility_id,
+          gl.reference_number AS invoice_ref,
+          gl.facility_id,
           CASE
-            WHEN ABS(SUM(CASE WHEN LOWER(type) IN ('receivable', 'recevable') THEN dr - cr ELSE 0 END)) < 0.05 THEN 0
-            ELSE GREATEST(SUM(CASE WHEN LOWER(type) IN ('receivable', 'recevable') THEN dr - cr ELSE 0 END), 0)
+            WHEN ABS(SUM(CASE WHEN gl.type = 'receivable' THEN gl.dr - gl.cr ELSE 0 END)) < 0.05 THEN 0
+            ELSE GREATEST(SUM(CASE WHEN gl.type = 'receivable' THEN gl.dr - gl.cr ELSE 0 END), 0)
           END AS ar_outstanding,
-          GREATEST(SUM(CASE WHEN LOWER(type) IN ('bank', 'deposit') THEN dr - cr ELSE 0 END), 0) AS cash_settled,
-          CASE WHEN SUM(CASE WHEN LOWER(type) IN ('receivable', 'recevable') THEN 1 ELSE 0 END) > 0 THEN 1 ELSE 0 END AS has_receivable_activity
-        FROM general_ledger
-        WHERE facility_id = :facilityId
-          AND reference_number IS NOT NULL
-          AND reference_number != ''
-        GROUP BY reference_number, facility_id
+          GREATEST(SUM(CASE WHEN gl.type IN ('bank', 'deposit') THEN gl.dr - gl.cr ELSE 0 END), 0) AS cash_settled,
+          CASE WHEN SUM(CASE WHEN gl.type = 'receivable' THEN 1 ELSE 0 END) > 0 THEN 1 ELSE 0 END AS has_receivable_activity
+        FROM general_ledger gl
+        INNER JOIN recent ON recent.invoice_ref = gl.reference_number
+        WHERE gl.facility_id = :facilityId
+          AND gl.type IN ('receivable', 'bank', 'deposit')
+        GROUP BY gl.reference_number, gl.facility_id
       ) se_tot ON ${sqlEq("se_tot.invoice_ref", "i.invoice_ref")} AND ${sqlEq("se_tot.facility_id", "i.facility_id")}
-      WHERE i.facility_id = :facilityId
-      ORDER BY COALESCE(i.transaction_date, i.created_at) DESC, i.invoice_id DESC
-      LIMIT :limit
     `,
     {
       replacements: { facilityId, limit },
@@ -717,42 +773,86 @@ async function fetchRecentProduction(sequelize, facilityId, limit = 5) {
 
 async function fetchBankAccountBalances(sequelize, facilityId, asOfDate) {
   try {
-    const rows = await sequelize.query(
+    const accounts = await sequelize.query(
       `
         SELECT
           ba.id,
           ba.account_name,
           ba.account_number,
           ba.bank_code,
-          ba.head AS account_code,
-          COALESCE(SUM(gl.dr - gl.cr), 0) AS balance
+          ba.head AS account_code
         FROM bank_accounts ba
-        LEFT JOIN general_ledger gl
-          ON (
-            ${sqlEq("CAST(gl.bank_account_id AS CHAR)", "CAST(ba.id AS CHAR)")}
-            OR ${sqlEq("gl.account_code", "ba.head")}
-          )
-          AND ${sqlEq("gl.facility_id", "ba.facility_id")}
-          AND DATE(gl.transaction_date) <= DATE(:asOfDate)
-          AND IFNULL(gl.type, '') != 'opening_balance'
         WHERE ba.facility_id = :facilityId
           AND ba.status = 'active'
-        GROUP BY ba.id, ba.account_name, ba.account_number, ba.bank_code, ba.head
         ORDER BY ba.account_name ASC
-        LIMIT 6
+        LIMIT 50
       `,
       {
-        replacements: { facilityId, asOfDate },
+        replacements: { facilityId },
         type: QueryTypes.SELECT,
       },
     );
+    if (!accounts.length) return [];
 
-    return rows.map((row) => ({
+    const ids = accounts.map((row) => Number(row.id)).filter((id) => Number.isFinite(id));
+    const heads = [
+      ...new Set(accounts.map((row) => row.account_code).filter(Boolean)),
+    ];
+
+    const [byId, byCode] = await Promise.all([
+      ids.length
+        ? sequelize.query(
+            `
+              SELECT bank_account_id AS id, COALESCE(SUM(dr - cr), 0) AS balance
+              FROM general_ledger
+              WHERE facility_id = :facilityId
+                AND transaction_date <= :asOfDate
+                AND type != 'opening_balance'
+                AND bank_account_id IN (:ids)
+              GROUP BY bank_account_id
+            `,
+            {
+              replacements: { facilityId, asOfDate, ids },
+              type: QueryTypes.SELECT,
+            },
+          )
+        : Promise.resolve([]),
+      heads.length
+        ? sequelize.query(
+            `
+              SELECT account_code AS code, COALESCE(SUM(dr - cr), 0) AS balance
+              FROM general_ledger
+              WHERE facility_id = :facilityId
+                AND transaction_date <= :asOfDate
+                AND type != 'opening_balance'
+                AND account_code IN (:heads)
+                AND bank_account_id IS NULL
+              GROUP BY account_code
+            `,
+            {
+              replacements: { facilityId, asOfDate, heads },
+              type: QueryTypes.SELECT,
+            },
+          )
+        : Promise.resolve([]),
+    ]);
+
+    const idMap = new Map(
+      byId.map((row) => [String(row.id), parseFloat(row.balance || 0)]),
+    );
+    const codeMap = new Map(
+      byCode.map((row) => [String(row.code), parseFloat(row.balance || 0)]),
+    );
+
+    return accounts.map((row) => ({
       id: row.id,
       name: row.account_name || "Bank Account",
       bankName: row.bank_code || "Bank",
       accountNumber: row.account_number,
-      balance: parseFloat(row.balance || 0),
+      balance:
+        idMap.get(String(row.id)) ||
+        codeMap.get(String(row.account_code || "")) ||
+        0,
     }));
   } catch (err) {
     console.error(
@@ -785,7 +885,8 @@ async function fetchTopProducts(sequelize, facilityId, fromDate, toDate) {
       INNER JOIN products p ON ${sqlEq("p.id", "s.productId")}
       WHERE ${sqlEq("p.facility_id", ":facilityId")}
         AND s.status = 'completed'
-        AND DATE(s.saleDate) BETWEEN DATE(:fromDate) AND DATE(:toDate)
+        AND s.saleDate >= :fromDate
+        AND s.saleDate < DATE_ADD(:toDate, INTERVAL 1 DAY)
       GROUP BY s.productId, product_name, product_sku, category
       HAVING units > 0 OR revenue > 0.001 OR cogs > 0.001
       ORDER BY revenue DESC
@@ -835,20 +936,19 @@ async function fetchTopCustomers(sequelize, facilityId, fromDate, toDate) {
           NULLIF(${sqlCol("c.store_name")}, ''),
           ${sqlCol("s.customerId")}
         ) AS customer_name,
-        COUNT(DISTINCT CONCAT(${sqlCol("s.customerId")}, '-', DATE(s.saleDate))) AS order_count,
+        COUNT(DISTINCT s.saleDate) AS order_count,
         COALESCE(SUM(s.total), 0) AS revenue
       FROM sales s
-      INNER JOIN products p ON ${sqlEq("p.id", "s.productId")}
+      INNER JOIN products p ON p.id = s.productId
       LEFT JOIN customers c
-        ON ${sqlEq("c.customerNo", "s.customerId")}
-        AND ${sqlEq("c.facilityId", "p.facility_id")}
-      WHERE ${sqlEq("p.facility_id", ":facilityId")}
+        ON c.customerNo = s.customerId
+        AND c.facilityId = p.facility_id
+      WHERE p.facility_id = :facilityId
         AND s.status = 'completed'
-        AND DATE(s.saleDate) BETWEEN DATE(:fromDate) AND DATE(:toDate)
+        AND s.saleDate >= :fromDate
+        AND s.saleDate < DATE_ADD(:toDate, INTERVAL 1 DAY)
       GROUP BY s.customerId, customer_name
       HAVING revenue > 0.001
-        AND LOWER(customer_name) NOT LIKE '%walk in customer%'
-        AND LOWER(customer_name) NOT LIKE '%walk-in customer%'
       ORDER BY revenue DESC
       LIMIT 50
     `,
@@ -858,12 +958,20 @@ async function fetchTopCustomers(sequelize, facilityId, fromDate, toDate) {
     },
   );
 
-  const items = rows.map((row) => ({
-    id: row.id,
-    name: row.customer_name,
-    orderCount: parseInt(row.order_count || 0, 10),
-    revenue: parseFloat(row.revenue || 0),
-  }));
+  const items = rows
+    .map((row) => ({
+      id: row.id,
+      name: row.customer_name,
+      orderCount: parseInt(row.order_count || 0, 10),
+      revenue: parseFloat(row.revenue || 0),
+    }))
+    .filter((row) => {
+      const name = String(row.name || "").toLowerCase();
+      return (
+        !name.includes("walk in customer") &&
+        !name.includes("walk-in customer")
+      );
+    });
 
   const byPrice = [...items].sort((a, b) => b.revenue - a.revenue).slice(0, 5);
   const byUnit = [...items]
@@ -873,223 +981,265 @@ async function fetchTopCustomers(sequelize, facilityId, fromDate, toDate) {
   return { byPrice, byUnit };
 }
 
-function agingBucket(dueDate, asOf = new Date()) {
-  if (!dueDate) return "current";
-  const due = moment(dueDate).startOf("day");
-  const today = moment(asOf).startOf("day");
-  const days = today.diff(due, "days");
-  if (days <= 0) return "current";
-  if (days <= 30) return "1_30";
-  if (days <= 60) return "31_60";
-  if (days <= 90) return "61_90";
-  return "90_plus";
+async function loadAgingConfig(sequelize, facilityId) {
+  try {
+    const rows = await sequelize.query(
+      `SELECT aging_periods FROM business WHERE id = :facilityId LIMIT 1`,
+      {
+        replacements: { facilityId },
+        type: QueryTypes.SELECT,
+      },
+    );
+    return parseAgingConfig(rows[0]?.aging_periods);
+  } catch (err) {
+    return {
+      receivable: [...DEFAULT_AGING_PERIODS],
+      payable: [...DEFAULT_AGING_PERIODS],
+    };
+  }
 }
 
-const EMPTY_AGING = () => ({
-  current: 0,
-  "1_30": 0,
-  "31_60": 0,
-  "61_90": 0,
-  "90_plus": 0,
-});
+async function fetchReceivablePayableSummary(
+  sequelize,
+  facilityId,
+  asOfDate,
+  periodsOverride,
+) {
+  const stored = await loadAgingConfig(sequelize, facilityId);
+  const override =
+    periodsOverride &&
+    typeof periodsOverride === "object" &&
+    !Array.isArray(periodsOverride)
+      ? periodsOverride
+      : { receivable: periodsOverride };
+  const recvPeriods = override.receivable
+    ? parseAgingPeriods(override.receivable)
+    : stored.receivable;
+  const payPeriods = override.payable
+    ? parseAgingPeriods(override.payable)
+    : stored.payable;
+  const recvSql = buildAgingSelectSql(recvPeriods);
+  const paySql = buildAgingSelectSql(payPeriods);
+  const replacements = { facilityId, asOfDate };
+  const [salesRows, purchaseRows] = await Promise.all([
+    sequelize.query(
+      `
+        SELECT ${recvSql.sql}
+        FROM (
+          SELECT
+            i.due_date,
+            ${SALES_INVOICE_AMOUNT_DUE_SQL} AS amount_due
+          FROM (
+            ${SALES_INVOICE_GL_SETTLEMENT_SUBQUERY}
+          ) se_tot
+          INNER JOIN invoices i
+            ON i.invoice_ref = se_tot.invoice_ref
+            AND i.facility_id = se_tot.facility_id
+            AND i.type = 'sales'
+        ) t
+        WHERE amount_due > 0.005
+      `,
+      { replacements, type: QueryTypes.SELECT },
+    ),
+    sequelize.query(
+      `
+        SELECT ${paySql.sql}
+        FROM (
+          SELECT
+            i.due_date,
+            (i.amount - COALESCE(payments.total_paid, 0)) AS amount_due
+          FROM invoices i
+          LEFT JOIN (
+            SELECT
+              gl.reference_number AS transaction_ref,
+              gl.facility_id,
+              SUM(
+                CASE
+                  WHEN gl.type = 'bank' THEN gl.cr
+                  WHEN gl.type = 'payment' THEN gl.dr
+                  ELSE 0
+                END
+              ) AS total_paid
+            FROM general_ledger gl
+            INNER JOIN invoices inv
+              ON inv.invoice_ref = gl.reference_number
+              AND inv.facility_id = gl.facility_id
+              AND inv.type = 'purchase'
+            WHERE gl.facility_id = :facilityId
+              AND gl.type IN ('bank', 'payment')
+            GROUP BY gl.reference_number, gl.facility_id
+          ) payments
+            ON payments.transaction_ref = i.invoice_ref
+            AND payments.facility_id = i.facility_id
+          WHERE i.type = 'purchase'
+            AND i.facility_id = :facilityId
+        ) t
+        WHERE amount_due > 0.005
+      `,
+      { replacements, type: QueryTypes.SELECT },
+    ),
+  ]);
 
-async function fetchReceivablePayableSummary(sequelize, facilityId, asOfDate) {
-  // Customer receipts are bank/deposit debits, and the open balance is the
-  // receivable leg still on the invoice. The supplier formula (bank credit)
-  // never sees those receipts, so it left the full invoice in the aging.
-  const salesRows = await fetchEnrichedSalesInvoices(sequelize, facilityId);
-
-  // Supplier bills are settled by a bank credit or a payment debit
-  // (goods-in-transit applied to the bill). Do not use the sales formula here.
-  const purchaseRows = await sequelize.query(
-    `
-      SELECT
-        i.amount,
-        COALESCE(payments.total_paid, 0) AS total_paid,
-        (i.amount - COALESCE(payments.total_paid, 0)) AS amount_due,
-        i.due_date
-      FROM invoices i
-      LEFT JOIN (
-        SELECT
-          reference_number AS transaction_ref,
-          facility_id,
-          SUM(
-            CASE
-              WHEN type = 'bank' THEN cr
-              WHEN type = 'payment' THEN dr
-              ELSE 0
-            END
-          ) AS total_paid
-        FROM general_ledger
-        WHERE type IN ('bank', 'payment')
-          AND facility_id = :facilityId
-          AND reference_number IS NOT NULL
-          AND reference_number != ''
-        GROUP BY reference_number, facility_id
-      ) payments
-        ON ${sqlEq("payments.transaction_ref", "i.invoice_ref")}
-        AND ${sqlEq("payments.facility_id", "i.facility_id")}
-      WHERE i.type = 'purchase'
-        AND i.facility_id = :facilityId
-    `,
-    { replacements: { facilityId }, type: QueryTypes.SELECT },
-  );
-
-  const receivableAging = EMPTY_AGING();
-  let totalReceivable = 0;
-  let receivableOpenCount = 0;
-  let receivableOverdue = 0;
-  for (const row of salesRows) {
-    const due = parseFloat(row.amount_due || 0);
-    if (due <= 0.005) continue;
-    totalReceivable += due;
-    receivableOpenCount += 1;
-    const bucket = agingBucket(row.due_date, asOfDate);
-    receivableAging[bucket] += due;
-    if (bucket !== "current") receivableOverdue += due;
-  }
-
-  const payableAging = EMPTY_AGING();
-  let totalPayable = 0;
-  let payableOpenCount = 0;
-  let payableOverdue = 0;
-  for (const row of purchaseRows) {
-    const due = parseFloat(row.amount_due || 0);
-    if (due <= 0.005) continue;
-    totalPayable += due;
-    payableOpenCount += 1;
-    const bucket = agingBucket(row.due_date, asOfDate);
-    payableAging[bucket] += due;
-    if (bucket !== "current") payableOverdue += due;
-  }
+  const ar = mapAgingRow(salesRows[0] || {}, recvSql.buckets);
+  const ap = mapAgingRow(purchaseRows[0] || {}, paySql.buckets);
+  const receivableAgingBuckets = recvSql.buckets.map(({ key, label }) => ({
+    key,
+    label,
+  }));
+  const payableAgingBuckets = paySql.buckets.map(({ key, label }) => ({
+    key,
+    label,
+  }));
 
   return {
-    totalReceivable,
-    totalPayable,
-    receivableAging,
-    payableAging,
-    receivableOpenCount,
-    payableOpenCount,
-    receivableOverdue,
-    payableOverdue,
+    totalReceivable: ar.total,
+    totalPayable: ap.total,
+    receivableAging: ar.aging,
+    payableAging: ap.aging,
+    receivableOpenCount: ar.openCount,
+    payableOpenCount: ap.openCount,
+    receivableOverdue: ar.overdue,
+    payableOverdue: ap.overdue,
+    agingBuckets: receivableAgingBuckets,
+    payableAgingBuckets,
+    agingPeriods: recvSql.cutoffs,
+    payableAgingPeriods: paySql.cutoffs,
   };
 }
 
 /**
  * Facility-wide customer deposit (advance) and supplier advance balances.
  * Customer deposit: GL type = deposit, credit-heavy (SUM(cr)-SUM(dr)).
- * Supplier advance: GL type in (accrued, advance), debit-heavy (SUM(dr)-SUM(cr)).
+ * Supplier advance: unapplied prepaid (accrued/advance/prepayment) plus
+ * unmatched overpayments plus goods-in-transit — same pool as Apply advance.
  */
 async function fetchAdvanceDepositBalances(sequelize, facilityId, limit = 8) {
-  const customerRows = await sequelize.query(
-    `
+  const replacements = { facilityId, rowLimit: limit };
+  const supplierBalanceSql = `
+    SELECT party_no, party_name, balance
+    FROM (
       SELECT
-        gl.transaction_ref AS party_no,
-        COALESCE(
-          NULLIF(${sqlCol("TRIM(c.fullname)")}, ''),
-          NULLIF(${sqlCol("TRIM(c.store_name)")}, ''),
-          NULLIF(${sqlCol("TRIM(c.company_name)")}, ''),
-          ${sqlCol("gl.transaction_ref")}
-        ) AS party_name,
-        GREATEST(COALESCE(SUM(gl.cr) - SUM(gl.dr), 0), 0) AS balance
-      FROM general_ledger gl
-      LEFT JOIN customers c
-        ON ${sqlEq("c.customerNo", "gl.transaction_ref")}
-        AND ${sqlEq("c.facilityId", "gl.facility_id")}
-      WHERE gl.facility_id = :facilityId
-        AND LOWER(gl.type) = 'deposit'
-        AND gl.transaction_ref IS NOT NULL
-        AND TRIM(gl.transaction_ref) != ''
-      GROUP BY
-        gl.transaction_ref,
-        c.fullname,
-        c.store_name,
-        c.company_name
-      HAVING GREATEST(COALESCE(SUM(gl.cr) - SUM(gl.dr), 0), 0) >= 0.05
-      ORDER BY balance DESC
-      LIMIT :rowLimit
-    `,
-    {
-      replacements: { facilityId, rowLimit: limit },
-      type: QueryTypes.SELECT,
-    },
-  );
-
-  const customerTotalRows = await sequelize.query(
-    `
-      SELECT COALESCE(SUM(party_balance), 0) AS total_balance,
-             COUNT(*) AS party_count
+        t.party_no,
+        COALESCE(NULLIF(TRIM(si.supplier_name), ''), t.party_no) AS party_name,
+        GREATEST(t.accrued_bal, 0)
+          + GREATEST(COALESCE(p.prepaid_bal, 0), 0)
+          + GREATEST(t.git_bal, 0) AS balance
       FROM (
         SELECT
-          GREATEST(COALESCE(SUM(cr) - SUM(dr), 0), 0) AS party_balance
+          SUBSTRING_INDEX(transaction_ref, '-', 2) AS party_no,
+          SUM(CASE
+            WHEN type IN ('accrued', 'advance', 'prepayment')
+            THEN dr - cr ELSE 0
+          END) AS accrued_bal,
+          SUM(CASE
+            WHEN type IN ('goods_in_transit', 'git')
+            THEN dr - cr ELSE 0
+          END) AS git_bal
         FROM general_ledger
         WHERE facility_id = :facilityId
-          AND LOWER(type) = 'deposit'
-          AND transaction_ref IS NOT NULL
-          AND TRIM(transaction_ref) != ''
-        GROUP BY transaction_ref
-        HAVING GREATEST(COALESCE(SUM(cr) - SUM(dr), 0), 0) >= 0.05
+          AND transaction_ref LIKE 'SUP-%'
+          AND type IN (
+            'accrued', 'advance', 'prepayment',
+            'goods_in_transit', 'git',
+            'payable', 'payables', 'payment'
+          )
+        GROUP BY SUBSTRING_INDEX(transaction_ref, '-', 2)
       ) t
-    `,
-    {
-      replacements: { facilityId },
-      type: QueryTypes.SELECT,
-    },
-  );
-
-  const supplierRows = await sequelize.query(
-    `
-      SELECT
-        gl.transaction_ref AS party_no,
-        COALESCE(
-          NULLIF(${sqlCol("TRIM(si.supplier_name)")}, ''),
-          NULLIF(${sqlCol("TRIM(si.company_name)")}, ''),
-          ${sqlCol("gl.transaction_ref")}
-        ) AS party_name,
-        GREATEST(COALESCE(SUM(gl.dr) - SUM(gl.cr), 0), 0) AS balance
-      FROM general_ledger gl
-      LEFT JOIN suppliersinfo si
-        ON ${sqlEq("CAST(si.supplier_number AS CHAR)", "CAST(gl.transaction_ref AS CHAR)")}
-        AND ${sqlEq("si.facilityId", "gl.facility_id")}
-      WHERE gl.facility_id = :facilityId
-        AND LOWER(gl.type) IN ('accrued', 'advance')
-        AND gl.transaction_ref IS NOT NULL
-        AND TRIM(gl.transaction_ref) != ''
-      GROUP BY
-        gl.transaction_ref,
-        si.supplier_name,
-        si.company_name
-      HAVING GREATEST(COALESCE(SUM(gl.dr) - SUM(gl.cr), 0), 0) >= 0.05
-      ORDER BY balance DESC
-      LIMIT :rowLimit
-    `,
-    {
-      replacements: { facilityId, rowLimit: limit },
-      type: QueryTypes.SELECT,
-    },
-  );
-
-  const supplierTotalRows = await sequelize.query(
-    `
-      SELECT COALESCE(SUM(party_balance), 0) AS total_balance,
-             COUNT(*) AS party_count
-      FROM (
+      LEFT JOIN (
+        SELECT supplier_number, MAX(supplier_name) AS supplier_name
+        FROM suppliersinfo
+        WHERE facilityId = :facilityId
+        GROUP BY supplier_number
+      ) si ON si.supplier_number = t.party_no
+      LEFT JOIN (
         SELECT
-          GREATEST(COALESCE(SUM(dr) - SUM(cr), 0), 0) AS party_balance
-        FROM general_ledger
-        WHERE facility_id = :facilityId
-          AND LOWER(type) IN ('accrued', 'advance')
-          AND transaction_ref IS NOT NULL
-          AND TRIM(transaction_ref) != ''
-        GROUP BY transaction_ref
-        HAVING GREATEST(COALESCE(SUM(dr) - SUM(cr), 0), 0) >= 0.05
-      ) t
-    `,
-    {
-      replacements: { facilityId },
-      type: QueryTypes.SELECT,
-    },
-  );
+          SUBSTRING_INDEX(transaction_ref, '-', 2) AS party_no,
+          SUM(ref_net) AS prepaid_bal
+        FROM (
+          SELECT
+            transaction_ref,
+            GREATEST(0, SUM(dr) - SUM(cr)) AS ref_net
+          FROM general_ledger
+          WHERE facility_id = :facilityId
+            AND transaction_ref LIKE 'SUP-%'
+            AND type IN ('payable', 'payables', 'payment')
+          GROUP BY transaction_ref
+        ) x
+        GROUP BY SUBSTRING_INDEX(transaction_ref, '-', 2)
+      ) p ON p.party_no = t.party_no
+    ) supplier_adv
+    WHERE balance >= 0.05
+  `;
+  const [customerRows, customerTotalRows, supplierRows, supplierTotalRows] =
+    await Promise.all([
+      sequelize.query(
+        `
+          SELECT
+            gl.transaction_ref AS party_no,
+            COALESCE(
+              NULLIF(TRIM(c.fullname), ''),
+              NULLIF(TRIM(c.store_name), ''),
+              NULLIF(TRIM(c.company_name), ''),
+              gl.transaction_ref
+            ) AS party_name,
+            GREATEST(COALESCE(SUM(gl.cr) - SUM(gl.dr), 0), 0) AS balance
+          FROM general_ledger gl
+          LEFT JOIN customers c
+            ON c.customerNo = gl.transaction_ref
+            AND c.facilityId = gl.facility_id
+          WHERE gl.facility_id = :facilityId
+            AND gl.type = 'deposit'
+            AND gl.transaction_ref IS NOT NULL
+            AND gl.transaction_ref != ''
+          GROUP BY
+            gl.transaction_ref,
+            c.fullname,
+            c.store_name,
+            c.company_name
+          HAVING GREATEST(COALESCE(SUM(gl.cr) - SUM(gl.dr), 0), 0) >= 0.05
+          ORDER BY balance DESC
+          LIMIT :rowLimit
+        `,
+        { replacements, type: QueryTypes.SELECT },
+      ),
+      sequelize.query(
+        `
+          SELECT COALESCE(SUM(party_balance), 0) AS total_balance,
+                 COUNT(*) AS party_count
+          FROM (
+            SELECT
+              GREATEST(COALESCE(SUM(cr) - SUM(dr), 0), 0) AS party_balance
+            FROM general_ledger
+            WHERE facility_id = :facilityId
+              AND type = 'deposit'
+              AND transaction_ref IS NOT NULL
+              AND transaction_ref != ''
+            GROUP BY transaction_ref
+            HAVING GREATEST(COALESCE(SUM(cr) - SUM(dr), 0), 0) >= 0.05
+          ) t
+        `,
+        { replacements: { facilityId }, type: QueryTypes.SELECT },
+      ),
+      sequelize.query(
+        `
+          ${supplierBalanceSql}
+          ORDER BY balance DESC
+          LIMIT :rowLimit
+        `,
+        { replacements, type: QueryTypes.SELECT },
+      ),
+      sequelize.query(
+        `
+          SELECT
+            COALESCE(SUM(balance), 0) AS total_balance,
+            COUNT(*) AS party_count
+          FROM (
+            ${supplierBalanceSql}
+          ) supplier_advances
+        `,
+        { replacements: { facilityId }, type: QueryTypes.SELECT },
+      ),
+    ]);
 
   const mapParties = (rows) =>
     (rows || []).map((row) => ({
@@ -1129,7 +1279,8 @@ async function fetchSalesByCategoryAndSupplier(
       INNER JOIN products p ON ${sqlEq("p.id", "s.productId")}
       WHERE ${sqlEq("p.facility_id", ":facilityId")}
         AND s.status = 'completed'
-        AND DATE(s.saleDate) BETWEEN DATE(:fromDate) AND DATE(:toDate)
+        AND s.saleDate >= :fromDate
+        AND s.saleDate < DATE_ADD(:toDate, INTERVAL 1 DAY)
       GROUP BY COALESCE(NULLIF(TRIM(p.category), ''), 'Uncategorized')
       HAVING revenue > 0.001 OR cogs > 0.001
       ORDER BY revenue DESC
@@ -1155,11 +1306,12 @@ async function fetchSalesByCategoryAndSupplier(
       FROM sales s
       INNER JOIN products p ON ${sqlEq("p.id", "s.productId")}
       LEFT JOIN suppliersinfo si
-        ON ${sqlEq("CAST(si.supplier_number AS CHAR)", "CAST(p.supplier_id AS CHAR)")}
-        AND ${sqlEq("si.facilityId", "p.facility_id")}
+        ON si.supplier_number = p.supplier_id
+        AND si.facilityId = p.facility_id
       WHERE ${sqlEq("p.facility_id", ":facilityId")}
         AND s.status = 'completed'
-        AND DATE(s.saleDate) BETWEEN DATE(:fromDate) AND DATE(:toDate)
+        AND s.saleDate >= :fromDate
+        AND s.saleDate < DATE_ADD(:toDate, INTERVAL 1 DAY)
       GROUP BY COALESCE(
           NULLIF(${sqlCol("TRIM(si.supplier_name)")}, ''),
           NULLIF(${sqlCol("TRIM(si.company_name)")}, ''),
@@ -1209,28 +1361,31 @@ async function fetchOutstandingBills(sequelize, facilityId) {
         AND ${sqlEq("si.facilityId", "i.facility_id")}
       LEFT JOIN (
         SELECT
-          reference_number AS transaction_ref,
-          facility_id,
+          gl.reference_number AS transaction_ref,
+          gl.facility_id,
           SUM(
             CASE
-              WHEN type = 'bank' THEN cr
-              WHEN type = 'payment' THEN dr
+              WHEN gl.type = 'bank' THEN gl.cr
+              WHEN gl.type = 'payment' THEN gl.dr
               ELSE 0
             END
           ) AS total_paid
-        FROM general_ledger
-        WHERE type IN ('bank', 'payment')
-          AND facility_id = :facilityId
-          AND reference_number IS NOT NULL
-          AND reference_number != ''
-        GROUP BY reference_number, facility_id
+        FROM general_ledger gl
+        INNER JOIN invoices inv
+          ON inv.invoice_ref = gl.reference_number
+          AND inv.facility_id = gl.facility_id
+          AND inv.type = 'purchase'
+        WHERE gl.facility_id = :facilityId
+          AND gl.type IN ('bank', 'payment')
+        GROUP BY gl.reference_number, gl.facility_id
       ) payments
         ON ${sqlEq("payments.transaction_ref", "i.invoice_ref")}
         AND ${sqlEq("payments.facility_id", "i.facility_id")}
       WHERE i.type = 'purchase'
         AND i.facility_id = :facilityId
+      HAVING amount_due >= 0.05
       ORDER BY i.due_date ASC
-      LIMIT 50
+      LIMIT 20
     `,
     { replacements: { facilityId }, type: QueryTypes.SELECT },
   );
@@ -1287,10 +1442,21 @@ async function fetchOutstandingBills(sequelize, facilityId) {
 }
 
 function withDashboardFallback(label, fallback, promise) {
-  return Promise.resolve(promise).catch((err) => {
-    console.error(`[FinancialDashboard] ${label} failed:`, err.message);
-    return fallback;
-  });
+  const startedAt = Date.now();
+  return Promise.resolve(promise)
+    .then((value) => {
+      console.log(
+        `[FinancialDashboard] ${label} ${Date.now() - startedAt}ms`,
+      );
+      return value;
+    })
+    .catch((err) => {
+      console.error(
+        `[FinancialDashboard] ${label} failed after ${Date.now() - startedAt}ms:`,
+        err.message,
+      );
+      return fallback;
+    });
 }
 
 const EMPTY_PERIOD_TOTALS = {
@@ -1309,12 +1475,16 @@ async function buildFinancialDashboardOverview(sequelize, options) {
   const fromDate = convertQueryDate(from) || defaults.fromDate;
   const toDate = convertQueryDate(to) || defaults.toDate;
   const prior = getPriorPeriod(fromDate, toDate);
+  const coaMap = await withDashboardFallback(
+    "chart of accounts",
+    new Map(),
+    fetchCoaClassMap(sequelize, facilityId),
+  );
 
   const [
     currentTotals,
     priorTotals,
-    cashInBank,
-    priorCashInBank,
+    cashBalances,
     profitLossTrend,
     operatingExpenseResult,
     recentActivity,
@@ -1330,23 +1500,22 @@ async function buildFinancialDashboardOverview(sequelize, options) {
     withDashboardFallback(
       "period totals",
       EMPTY_PERIOD_TOTALS,
-      fetchPeriodTotals(sequelize, facilityId, fromDate, toDate),
+      fetchPeriodTotals(sequelize, facilityId, fromDate, toDate, coaMap),
     ),
     withDashboardFallback(
       "prior period totals",
       EMPTY_PERIOD_TOTALS,
-      fetchPeriodTotals(sequelize, facilityId, prior.fromDate, prior.toDate),
+      fetchPeriodTotals(sequelize, facilityId, prior.fromDate, prior.toDate, coaMap),
     ),
-    withDashboardFallback("cash in bank", 0, fetchCashInBank(sequelize, facilityId, toDate)),
     withDashboardFallback(
-      "prior cash in bank",
-      0,
-      fetchCashInBank(sequelize, facilityId, prior.toDate),
+      "cash in bank",
+      { cashInBank: 0, priorCashInBank: 0 },
+      fetchCashInBank(sequelize, facilityId, toDate, prior.toDate),
     ),
     withDashboardFallback(
       "profit and loss trend",
       [],
-      fetchProfitLossTrend(sequelize, facilityId, fromDate, toDate),
+      fetchProfitLossTrend(sequelize, facilityId, fromDate, toDate, coaMap),
     ),
     withDashboardFallback(
       "operating expenses",
@@ -1379,14 +1548,28 @@ async function buildFinancialDashboardOverview(sequelize, options) {
       {
         totalReceivable: 0,
         totalPayable: 0,
-        receivableAging: EMPTY_AGING(),
-        payableAging: EMPTY_AGING(),
+        receivableAging: emptyAgingMap(DEFAULT_AGING_PERIODS),
+        payableAging: emptyAgingMap(DEFAULT_AGING_PERIODS),
         receivableOpenCount: 0,
         payableOpenCount: 0,
         receivableOverdue: 0,
         payableOverdue: 0,
+        agingBuckets: [],
+        payableAgingBuckets: [],
+        agingPeriods: DEFAULT_AGING_PERIODS,
+        payableAgingPeriods: DEFAULT_AGING_PERIODS,
       },
-      fetchReceivablePayableSummary(sequelize, facilityId, toDate),
+      fetchReceivablePayableSummary(
+        sequelize,
+        facilityId,
+        toDate,
+        options.agingPeriods || options.payableAgingPeriods
+          ? {
+              receivable: options.agingPeriods,
+              payable: options.payableAgingPeriods,
+            }
+          : undefined,
+      ),
     ),
     withDashboardFallback(
       "sales breakdown",
@@ -1426,7 +1609,8 @@ async function buildFinancialDashboardOverview(sequelize, options) {
     currentTotals.netProfit,
     priorTotals.netProfit,
   );
-  const cashChange = pctChange(cashInBank, priorCashInBank);
+  const cashInBank = cashBalances.cashInBank || 0;
+  const cashChange = pctChange(cashInBank, cashBalances.priorCashInBank);
   const cogsChange = pctChange(currentTotals.cogs, priorTotals.cogs);
   const gpChange = pctChange(currentTotals.grossProfit, priorTotals.grossProfit);
   const opexChange = pctChange(

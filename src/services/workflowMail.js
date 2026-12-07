@@ -754,7 +754,6 @@ async function getUserById(userId) {
     `SELECT id, email, firstname, lastname, status
      FROM users
      WHERE id = :id
-        OR CONVERT(id USING utf8mb4) = CONVERT(:id USING utf8mb4)
      LIMIT 1`,
     { replacements: { id }, type: QueryTypes.SELECT },
   );
@@ -791,8 +790,7 @@ async function getUsersWithPrivilegeAccess(
   const memberships = await db.sequelize.query(
     `SELECT user_id, access_to, functionalities, role
      FROM membership
-     WHERE business_id = :businessId
-        OR CONVERT(business_id USING utf8mb4) = CONVERT(:businessId USING utf8mb4)`,
+     WHERE business_id = :businessId`,
     { replacements: { businessId: String(businessId) }, type: QueryTypes.SELECT },
   );
 

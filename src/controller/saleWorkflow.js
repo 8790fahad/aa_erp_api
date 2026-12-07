@@ -1593,6 +1593,63 @@ async function enrichFulfillments(rows) {
   });
 }
 
+function sameActorId(a, b) {
+  const left = String(a ?? "").trim();
+  const right = String(b ?? "").trim();
+  if (!left || !right) return false;
+  return left === right;
+}
+
+function separatorIdsFromHistory(history) {
+  const ids = new Set();
+  let sawGoodsIssuePrint = false;
+  for (const entry of normalizeHistory(history)) {
+    if (entry?.separated_by) {
+      ids.add(String(entry.separated_by).trim());
+    }
+    const by = String(entry?.by || "").trim();
+    const status = String(entry?.status || "");
+    const note = String(entry?.note || "").toLowerCase();
+    if (status === "final_invoice" && note.includes("separat") && by) {
+      ids.add(by);
+    }
+    if (
+      status === "warehouse_picking" &&
+      by &&
+      (note.includes("separat") ||
+        note.includes("invoice cop") ||
+        note.includes("goods issue"))
+    ) {
+      ids.add(by);
+    }
+    if (entry?.print_document === "goods_issue" && by && !sawGoodsIssuePrint) {
+      ids.add(by);
+      sawGoodsIssuePrint = true;
+    }
+  }
+  return [...ids].filter(Boolean);
+}
+
+const SEPARATOR_CANNOT_COLLECT_MESSAGE =
+  "You printed this invoice at Invoice Separation. Another warehouse staff must collect it.";
+
+function collectorBlockedBySeparator(history, userId) {
+  const uid = String(userId || "").trim();
+  if (!uid) return false;
+  return separatorIdsFromHistory(history).some((id) => sameActorId(id, uid));
+}
+
+function withCollectorDuty(pack, workflow, userId) {
+  const history = workflow?.history;
+  const blocked = collectorBlockedBySeparator(history, userId);
+  return {
+    ...pack,
+    separated_by: separatorIdsFromHistory(history)[0] || null,
+    collector_blocked: blocked,
+    collector_block_reason: blocked ? SEPARATOR_CANNOT_COLLECT_MESSAGE : null,
+  };
+}
+
 async function maybeAdvanceAfterAllCollected({
   facilityId,
   saleCode,
@@ -5300,6 +5357,7 @@ async function releaseSaleToWarehouse(row, { updated_by, note, transaction }) {
 
   const now = new Date();
   for (const pack of fulfillments) {
+    if (String(pack.status || "").toLowerCase() === "collected") continue;
     if (pack.status === "pending") {
       pack.status = "printed";
     }
@@ -5309,6 +5367,7 @@ async function releaseSaleToWarehouse(row, { updated_by, note, transaction }) {
   }
 
   const branchCount = fulfillments.length;
+  const separatedBy = updated_by || null;
   row.history = pushHistory(
     row.history,
     "final_invoice",
@@ -5317,6 +5376,7 @@ async function releaseSaleToWarehouse(row, { updated_by, note, transaction }) {
       `Invoice separated into ${branchCount} branch cop${
         branchCount === 1 ? "y" : "ies"
       }`,
+    { separated_by: separatedBy },
   );
   row.status = "warehouse_picking";
   row.history = pushHistory(
@@ -5324,20 +5384,14 @@ async function releaseSaleToWarehouse(row, { updated_by, note, transaction }) {
     "warehouse_picking",
     updated_by,
     "Branch invoice copies ready for warehouse collection",
+    { separated_by: separatedBy },
   );
   row.updated_by = updated_by || row.updated_by;
   await persistLockedWorkflow(row, transaction);
 
-  const afterCollect = await maybeAdvanceAfterAllCollected({
-    facilityId,
-    saleCode,
-    updatedBy: updated_by,
-    transaction,
-  });
-
   return {
     ok: true,
-    row: afterCollect || row,
+    row,
     fulfillments,
     branchCount,
   };
@@ -5464,6 +5518,13 @@ exports.completeSeparation = async (req, res) => {
 
 const SUPERUSER_KEYS = ["Administrator", "Super Administrator", "Admin"];
 const REPRINT_GOODS_ISSUE_PRIVILEGE = "Reprint Goods Issue Note";
+const WAREHOUSE_COLLECT_PRIVILEGES = [
+  "Warehouse Collection",
+  "Warehouse Requests",
+];
+const WAREHOUSE_HISTORY_PRIVILEGE = "Warehouse Collection History";
+const COLLECT_PRIVILEGE_MESSAGE =
+  "You do not have Warehouse Collection permission.";
 
 function parseFuncList(value) {
   if (Array.isArray(value)) {
@@ -5475,9 +5536,14 @@ function parseFuncList(value) {
   return [];
 }
 
-async function userCanReprintGoodsIssue(facilityId, userId) {
+async function userHasMembershipPrivileges(facilityId, userId, privilegeKeys) {
   const uid = String(userId || "").trim();
-  if (!facilityId || !uid) return false;
+  const keys = Array.isArray(privilegeKeys)
+    ? privilegeKeys.map((item) => String(item || "").trim()).filter(Boolean)
+    : privilegeKeys
+      ? [String(privilegeKeys).trim()]
+      : [];
+  if (!facilityId || !uid || !keys.length) return false;
   try {
     const bizRows = await db.sequelize.query(
       `SELECT business_admin FROM business WHERE id = :facilityId LIMIT 1`,
@@ -5492,7 +5558,7 @@ async function userCanReprintGoodsIssue(facilityId, userId) {
       `SELECT functionalities, role
        FROM membership
        WHERE business_id = :facilityId
-         AND CAST(user_id AS CHAR) = CAST(:userId AS CHAR)
+         AND user_id = :userId
        LIMIT 1`,
       {
         replacements: { facilityId, userId: uid },
@@ -5504,11 +5570,32 @@ async function userCanReprintGoodsIssue(facilityId, userId) {
     if (SUPERUSER_KEYS.some((key) => funcs.includes(key) || role === key)) {
       return true;
     }
-    return funcs.includes(REPRINT_GOODS_ISSUE_PRIVILEGE);
+    return keys.some((key) => funcs.includes(key));
   } catch (err) {
-    console.warn("userCanReprintGoodsIssue:", err.message);
+    console.warn("userHasMembershipPrivileges:", err.message);
     return false;
   }
+}
+
+async function userCanReprintGoodsIssue(facilityId, userId) {
+  return userHasMembershipPrivileges(facilityId, userId, [
+    REPRINT_GOODS_ISSUE_PRIVILEGE,
+  ]);
+}
+
+async function userCanCollectWarehouse(facilityId, userId) {
+  return userHasMembershipPrivileges(
+    facilityId,
+    userId,
+    WAREHOUSE_COLLECT_PRIVILEGES,
+  );
+}
+
+async function userCanViewWarehouseRequests(facilityId, userId) {
+  return userHasMembershipPrivileges(facilityId, userId, [
+    ...WAREHOUSE_COLLECT_PRIVILEGES,
+    WAREHOUSE_HISTORY_PRIVILEGE,
+  ]);
 }
 
 exports.recordDocumentPrint = async (req, res) => {
@@ -5625,28 +5712,44 @@ exports.markFulfillmentPrinted = async (req, res) => {
       });
     }
 
+    const actor = updated_by || req.user?.id;
+    const status = String(row.status || "").toLowerCase();
+    const isCollected = status === "collected";
     const alreadyPrinted =
       Boolean(row.printed_at) ||
-      ["printed", "collecting", "collected"].includes(
-        String(row.status || "").toLowerCase(),
-      );
+      ["printed", "collecting", "collected"].includes(status);
     if (alreadyPrinted) {
-      const actor = updated_by || req.user?.id;
       const allowed = await userCanReprintGoodsIssue(facilityId, actor);
       if (!allowed) {
-        return res.status(403).json({
-          success: false,
-          message:
-            "This Goods Issue Note is already printed. Reprint requires permission.",
+        const sameOriginalPrinter = sameActorId(row.updated_by, actor);
+        if (isCollected || !sameOriginalPrinter) {
+          return res.status(403).json({
+            success: false,
+            message:
+              "This Goods Issue Note is already printed. Reprint requires permission.",
+          });
+        }
+      }
+      if (isCollected) {
+        const full = await db.SaleFulfillment.findByPk(row.id, {
+          include: [{ model: db.SaleFulfillmentLine, as: "lines" }],
+        });
+        const [enriched] = await enrichFulfillments([full]);
+        return res.json({
+          success: true,
+          message: "Pack marked as printed",
+          results: enriched,
         });
       }
     }
 
-    if (row.status === "pending") {
+    if (status === "pending") {
       row.status = "printed";
     }
-    row.printed_at = new Date();
-    row.updated_by = updated_by || row.updated_by;
+    row.printed_at = row.printed_at || new Date();
+    if (status !== "collecting") {
+      row.updated_by = actor || row.updated_by;
+    }
     await row.save();
 
     const full = await db.SaleFulfillment.findByPk(row.id, {
@@ -5687,6 +5790,16 @@ exports.markFulfillmentCollected = async (req, res) => {
       });
     }
 
+    const collectorId = updated_by || req.user?.id || req.query?.userId;
+    const canCollect = await userCanCollectWarehouse(facilityId, collectorId);
+    if (!canCollect) {
+      await transaction.rollback();
+      return res.status(403).json({
+        success: false,
+        message: COLLECT_PRIVILEGE_MESSAGE,
+      });
+    }
+
     const where = { facility_id: facilityId };
     if (id) where.id = id;
     if (packCode) where.pack_code = packCode;
@@ -5704,7 +5817,6 @@ exports.markFulfillmentCollected = async (req, res) => {
       });
     }
 
-    const collectorId = updated_by || req.user?.id || req.query?.userId;
     const assigned = await assignedWarehouseIds(collectorId, facilityId);
     if (
       assigned.length &&
@@ -5731,6 +5843,22 @@ exports.markFulfillmentCollected = async (req, res) => {
       });
     }
 
+    if (collectorBlockedBySeparator(saleWorkflow?.history, collectorId)) {
+      await transaction.rollback();
+      return res.status(403).json({
+        success: false,
+        message: SEPARATOR_CANNOT_COLLECT_MESSAGE,
+      });
+    }
+
+    if (String(row.status || "").toLowerCase() === "collected") {
+      await transaction.rollback();
+      return res.status(400).json({
+        success: false,
+        message: "This branch invoice is already collected",
+      });
+    }
+
     const lines = row.lines || [];
     const targetIds = Array.isArray(lineIds)
       ? lineIds.map((x) => Number(x))
@@ -5752,9 +5880,12 @@ exports.markFulfillmentCollected = async (req, res) => {
       where: { fulfillment_id: row.id },
       transaction,
     });
-    const allDone = refreshed.every(
-      (l) => Number(l.qty_collected || 0) >= Number(l.qty || 0),
-    );
+    const collectable = refreshed.filter((l) => Number(l.qty || 0) > 0.0001);
+    const allDone =
+      collectable.length > 0 &&
+      collectable.every(
+        (l) => Number(l.qty_collected || 0) >= Number(l.qty || 0),
+      );
     const anyDone = refreshed.some((l) => Number(l.qty_collected || 0) > 0);
 
     if (allDone) {
@@ -5818,9 +5949,17 @@ exports.listWarehouseRequests = async (req, res) => {
       });
     }
 
+    const actorId = userId || req.user?.id;
+    const canView = await userCanViewWarehouseRequests(facilityId, actorId);
+    if (!canView) {
+      return res.status(403).json({
+        success: false,
+        message: COLLECT_PRIVILEGE_MESSAGE,
+      });
+    }
     const scopedBranchIds = await warehouseScopeBranchIds({
       facilityId,
-      userId: userId || req.user?.id,
+      userId: actorId,
       branchIdQuery: branchId,
     });
     const assigned = await assignedWarehouseIds(
@@ -5839,8 +5978,7 @@ exports.listWarehouseRequests = async (req, res) => {
     }
 
     if (String(req.query.countOnly || "") === "1") {
-      const eq = (a, b) =>
-        `CONVERT(${a} USING utf8mb4) COLLATE utf8mb4_general_ci = CONVERT(${b} USING utf8mb4) COLLATE utf8mb4_general_ci`;
+      const eq = (a, b) => `${a} = ${b}`;
       const replacements = { facilityId: String(facilityId) };
       let branchSql = "";
       if (scopedBranchIds.length === 1) {
@@ -6061,10 +6199,13 @@ exports.listWarehouseRequests = async (req, res) => {
         : null;
       return res.json({
         success: true,
-        results: enriched.map((pack) => ({
-          ...pack,
-          workflow: workflowView,
-        })),
+        results: enriched.map((pack) =>
+          withCollectorDuty(
+            { ...pack, workflow: workflowView },
+            plain,
+            actorId,
+          ),
+        ),
         count: enriched.length,
       });
     }
@@ -6162,10 +6303,10 @@ exports.listWarehouseRequests = async (req, res) => {
       });
     }
 
-    const results = enriched.map((p) => ({
-      ...p,
-      workflow: wfByCode.get(p.sale_code) || null,
-    }));
+    const results = enriched.map((p) => {
+      const workflow = wfByCode.get(p.sale_code) || null;
+      return withCollectorDuty({ ...p, workflow }, workflow, actorId);
+    });
 
     return res.json({
       success: true,

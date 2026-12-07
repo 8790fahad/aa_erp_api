@@ -53,7 +53,7 @@ module.exports = (sequelize, DataTypes) => {
         defaultValue: null,
       },
       bank_account_id: {
-        type: DataTypes.STRING(50),
+        type: DataTypes.INTEGER,
         allowNull: true,
         defaultValue: null,
       },

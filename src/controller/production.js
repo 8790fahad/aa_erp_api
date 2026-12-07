@@ -270,7 +270,7 @@ exports.getMaterialRequisitionById = async (req, res) => {
             FROM store_entries se
             WHERE se.product_id = mri.product_code
               AND se.facilityId = :facilityId
-              AND LOWER(TRIM(se.branch_name)) = 'raw material'
+              AND se.branch_name_norm = 'raw material'
         ), 0) AS quantity_balance,
         mri.notes,
         mri.created_at,
@@ -560,7 +560,7 @@ export const approveMaterialRequisition = async (req, res) => {
          FROM store_entries
          WHERE product_id = :sku
            AND facilityId = :facilityId
-           AND LOWER(TRIM(branch_name)) = 'raw material'`,
+           AND branch_name_norm = 'raw material'`,
         {
           replacements: { sku, facilityId },
           type: db.sequelize.QueryTypes.SELECT,

@@ -289,9 +289,9 @@ exports.getProductionCostingRecords = async (req, res) => {
           JSON_UNQUOTE(JSON_EXTRACT(pr.data, '$.batchNo')),
           pr.id
         ) AS batch_id,
-        CAST(JSON_UNQUOTE(JSON_EXTRACT(pr.data, '$.products[0].finishedGoods[0].goodQuantity')) AS DECIMAL(18,4)) AS good_qty,
-        CAST(JSON_UNQUOTE(JSON_EXTRACT(pr.data, '$.products[0].finishedGoods[0].wasteQuantity')) AS DECIMAL(18,4)) AS waste_qty,
-        CAST(JSON_UNQUOTE(JSON_EXTRACT(pr.data, '$.products[0].finishedGoods[0].yieldPct')) AS DECIMAL(10,2)) AS yield_pct,
+        (JSON_UNQUOTE(JSON_EXTRACT(pr.data, '$.products[0].finishedGoods[0].goodQuantity')) + 0) AS good_qty,
+        (JSON_UNQUOTE(JSON_EXTRACT(pr.data, '$.products[0].finishedGoods[0].wasteQuantity')) + 0) AS waste_qty,
+        (JSON_UNQUOTE(JSON_EXTRACT(pr.data, '$.products[0].finishedGoods[0].yieldPct')) + 0) AS yield_pct,
         JSON_UNQUOTE(JSON_EXTRACT(pr.data, '$.runStatus')) AS run_status,
         (
           SELECT CONCAT(u.firstname, ' ', u.lastname)
@@ -358,7 +358,7 @@ exports.getProductionRecords = async (req, res) => {
     const query = `
       SELECT
         pr.*,
-        CAST(
+        (
           COALESCE(
             JSON_UNQUOTE(
               JSON_EXTRACT(
@@ -374,9 +374,9 @@ exports.getProductionRecords = async (req, res) => {
               )
             ),
             JSON_UNQUOTE(JSON_EXTRACT(pr.data, '$.products[0].finishedGoods[0].goodQuantity'))
-          ) AS DECIMAL(18,4)
+          ) + 0
         ) AS good_qty,
-        CAST(
+        (
           COALESCE(
             JSON_UNQUOTE(
               JSON_EXTRACT(
@@ -392,9 +392,9 @@ exports.getProductionRecords = async (req, res) => {
               )
             ),
             JSON_UNQUOTE(JSON_EXTRACT(pr.data, '$.products[0].finishedGoods[0].wasteQuantity'))
-          ) AS DECIMAL(18,4)
+          ) + 0
         ) AS waste_qty,
-        CAST(JSON_UNQUOTE(JSON_EXTRACT(pr.data, '$.products[0].finishedGoods[0].yieldPct')) AS DECIMAL(10,2)) AS yield_pct,
+        (JSON_UNQUOTE(JSON_EXTRACT(pr.data, '$.products[0].finishedGoods[0].yieldPct')) + 0) AS yield_pct,
         JSON_UNQUOTE(JSON_EXTRACT(pr.data, '$.runStatus')) AS run_status,
         CONCAT(u.firstname, ' ', u.lastname) as creator_name
       FROM production_records pr

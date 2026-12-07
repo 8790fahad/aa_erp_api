@@ -61,6 +61,12 @@ module.exports = (sequelize, DataTypes) => {
       timestamps: false,
       underscored: true,
       freezeTableName: true,
+      indexes: [
+        {
+          name: "idx_notifications_facility_user_read",
+          fields: ["facility_id", "user_id", "read_at"],
+        },
+      ],
     },
   );
 

@@ -18,11 +18,7 @@ const {
 } = require("../utils/storeLotExpiry");
 const { balanceLedgerEntries } = require("../utils/ledgerBalance");
 
-/** Mixed dump collations (utf8mb4_unicode_ci vs utf8mb4_general_ci) break JOIN '='. */
-const sqlEq = (a, b) =>
-  `CONVERT(${a} USING utf8mb4) COLLATE utf8mb4_general_ci = CONVERT(${b} USING utf8mb4) COLLATE utf8mb4_general_ci`;
-const sqlCol = (expr) =>
-  `CONVERT(${expr} USING utf8mb4) COLLATE utf8mb4_general_ci`;
+const { sqlEq, sqlCol } = require("../utils/sqlCollate");
 
 async function resolveSaleExpiry() {
   return resolveStockOutExpiry();
@@ -3374,7 +3370,7 @@ async function userCanEditSalesInvoice(facilityId, userId) {
       `SELECT functionalities, role
        FROM membership
        WHERE business_id = :facilityId
-         AND CAST(user_id AS CHAR) = CAST(:userId AS CHAR)
+         AND user_id = :userId
        LIMIT 1`,
       {
         replacements: { facilityId, userId: uid },
@@ -7447,8 +7443,8 @@ exports.getSalesLineReport = async (req, res) => {
         ON b.id = COALESCE(NULLIF(se.branchId, 0), NULLIF(i.branchId, 0))
       LEFT JOIN users u_sp
         ON ${sqlEq(
-          "CAST(u_sp.id AS CHAR)",
-          "CAST(COALESCE(NULLIF(TRIM(se.user_id), ''), NULLIF(TRIM(se.inserted_by), '')) AS CHAR)",
+          "u_sp.id",
+          "COALESCE(NULLIF(TRIM(se.user_id), ''), NULLIF(TRIM(se.inserted_by), ''))",
         )}
     `;
 

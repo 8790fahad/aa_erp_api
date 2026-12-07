@@ -15,11 +15,11 @@ module.exports = (sequelize, DataTypes) => {
       qty_out: { type: DataTypes.FLOAT, defaultValue: 0 },
       cost: { type: DataTypes.FLOAT, defaultValue: 0 },
       vat_amount: { type: DataTypes.DECIMAL(18, 2), allowNull: false, defaultValue: 0 },
-      bank_account_id: { type: DataTypes.STRING },
+      bank_account_id: { type: DataTypes.INTEGER, allowNull: true },
       transaction_date: { type: DataTypes.DATE },
       facilityId: {
         type: DataTypes.STRING,
-        collate: "utf8mb4_general_ci",
+        collate: "utf8mb4_unicode_ci",
         references: {
           model: "business",
           key: "id",
@@ -43,8 +43,8 @@ module.exports = (sequelize, DataTypes) => {
       timestamps: true,
       createdAt: "created_at",
       updatedAt: false,
-      charset: "latin1", // ✅ set charset
-      collate: "latin1_swedish_ci",
+      charset: "utf8mb4",
+      collate: "utf8mb4_unicode_ci",
     }
   );
 

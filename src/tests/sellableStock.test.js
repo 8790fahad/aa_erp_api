@@ -79,9 +79,9 @@ test("search of 3+ characters finds products by name then attaches stock", async
   assert.doesNotMatch(queryCalls[1].sql, /CONVERT\(se\./);
   assert.match(
     queryCalls[1].sql,
-    /CONVERT\(b\.facilityId USING utf8mb4\) COLLATE utf8mb4_general_ci = se\.facilityId/,
+    /b\.facilityId = se\.facilityId/,
   );
-  assert.doesNotMatch(queryCalls[1].sql, /branch_name_norm/);
+  assert.match(queryCalls[1].sql, /se\.branch_name_norm IN/);
   assert.equal(rows.length, 1);
   assert.equal(rows[0].item_name, "BUA Rice India");
   assert.equal(rows[0].sku, "P010");

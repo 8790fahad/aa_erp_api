@@ -14,9 +14,9 @@ const SELLABLE_ZONES = [
 const zoneListSql = () =>
   SELLABLE_ZONES.map((z) => `'${z}'`).join(", ");
 
-/** Zone filter that works before/without the generated branch_name_norm column. */
+/** Zone filter on the generated column so idx_se_zone can be used. */
 const zonePred = (alias = "se") =>
-  `LOWER(TRIM(${alias}.branch_name)) IN (${zoneListSql()})`;
+  `${alias}.branch_name_norm IN (${zoneListSql()})`;
 
 const facilityEq = (col) => `${col} = :facilityId`;
 
@@ -310,7 +310,7 @@ async function queryReadyForSales({
       p.facility_id AS facilityId,
       se.branchId AS branchId,
       COALESCE(p.selling_price, 0) AS selling_price,
-      CAST(NULL AS DATE) AS expiry_date,
+      NULL AS expiry_date,
       pm.multiplier_type AS multiplier_type,
       se.multiplier_id AS multiplier_id,
       COALESCE(SUM(se.qty_in - se.qty_out), 0) AS balance,
@@ -439,10 +439,44 @@ async function getSellableQtyMap({ facilityId, skus, transaction }) {
   return map;
 }
 
+async function listSellableBalancesBySku({ facilityId, skus, transaction }) {
+  const unique = [...new Set((skus || []).filter(Boolean).map(String))];
+  if (!unique.length || !facilityId) return [];
+
+  return db.sequelize.query(
+    `SELECT
+        se.product_id AS sku,
+        se.branchId AS branch_id,
+        COALESCE(NULLIF(TRIM(MAX(b.branch_name)), ''), 'Store') AS branch_name,
+        IFNULL(SUM(se.qty_in - se.qty_out), 0) AS balance
+       FROM store_entries se
+       LEFT JOIN branches b
+         ${branchFacilityJoin}
+      WHERE ${skuInList("se.product_id")}
+        AND ${facilityEq("se.facilityId")}
+        AND ${zonePred("se")}
+        AND se.branchId IS NOT NULL
+        AND se.branchId > 0
+      GROUP BY se.product_id, se.branchId
+     HAVING ABS(IFNULL(SUM(se.qty_in - se.qty_out), 0)) > 0.0001
+      ORDER BY balance DESC`,
+    {
+      replacements: {
+        skus: unique,
+        facilityId: String(facilityId),
+      },
+      type: db.sequelize.QueryTypes.SELECT,
+      transaction,
+    },
+  );
+}
+
 module.exports = {
   SELLABLE_ZONES,
+  zonePred,
   getSellableQtyAtBranch,
   listSellableBranchesForSku,
   listReadyForSales,
   getSellableQtyMap,
+  listSellableBalancesBySku,
 };

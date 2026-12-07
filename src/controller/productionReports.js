@@ -6,6 +6,7 @@ const {
   STORE_ENTRY_TYPE,
 } = require("../constants/storeEntryTypes");
 const { snapPurchaseUnitCost } = require("../utils/purchaseUnitCost");
+const { sqlEq: skuEq } = require("../utils/sqlCollate");
 
 /**
  * Stock valuation unit cost = cost after tax + VAT.
@@ -24,13 +25,44 @@ const saleNetUnitCostSql = `(
   - IF(se.qty_out > 0, COALESCE(se.vat_amount, 0) / se.qty_out, 0)
 )`;
 
-/** Normalize mixed utf8mb4 collations before comparing SKU columns. */
-const skuEq = (a, b) =>
-  `CONVERT(${a} USING utf8mb4) COLLATE utf8mb4_general_ci = CONVERT(${b} USING utf8mb4) COLLATE utf8mb4_general_ci`;
+const FG_ITEM_TYPES_SQL =
+  "'Finished Good', 'By-Product', 'Resalable', 'Semi Finished'";
+const RM_ITEM_TYPES_SQL = "'Raw Material'";
+
+const RECEIPT_AS_OF_SQL = `(
+  (se.receive_date IS NOT NULL AND se.receive_date <= :asOfDate)
+  OR (se.receive_date IS NULL AND DATE(se.createdAt) <= :asOfDate)
+)`;
+
+const RECEIPT_DATE_ORDER_SQL = `CASE
+  WHEN se.receive_date IS NOT NULL AND se.receive_date > '2000-01-01'
+  THEN se.receive_date
+  ELSE DATE(se.createdAt)
+END`;
 
 function isBatchValuationMethod(method) {
   const raw = String(method || "").trim().toUpperCase().replace(/[_-]+/g, " ");
   return raw === "BATCH" || raw === "BATCH BY BATCH" || raw === "SPECIFIC";
+}
+
+function isAvcoValuationMethod(method) {
+  const raw = String(method || "").trim().toUpperCase().replace(/[_-]+/g, " ");
+  return (
+    raw === "AVCO" ||
+    raw === "WAC" ||
+    raw === "WEIGHTED AVERAGE" ||
+    raw === "WEIGHTED AVERAGE COST"
+  );
+}
+
+function isSellingValuationMethod(method) {
+  const raw = String(method || "").trim().toUpperCase().replace(/[_-]+/g, " ");
+  return raw === "SELLING" || raw === "SELLING PRICE";
+}
+
+function isLifoValuationMethod(method) {
+  const raw = String(method || "").trim().toUpperCase().replace(/[_-]+/g, " ");
+  return raw === "LIFO";
 }
 
 /** Purchase price cleans kobo. Batch cost keeps the figure stored on the receipt. */
@@ -47,8 +79,11 @@ function usesPurchasePrice(mode) {
   );
 }
 
-function unitCostForReport(layerCost, listCost) {
-  return snapPurchaseUnitCost(layerCost, listCost);
+/** Receipt cost only. Never substitute the live product master price. */
+function unitCostForReport(layerCost) {
+  const cost = Number(layerCost);
+  if (!Number.isFinite(cost) || cost <= 0) return 0;
+  return Number(cost.toFixed(2));
 }
 
 function batchRefLabel(value) {
@@ -56,26 +91,35 @@ function batchRefLabel(value) {
   return ref || "—";
 }
 
-function consumeLayerQty(layers, qtyOut, matchFn = null, fallback = true) {
+function consumeLayerQty(
+  layers,
+  qtyOut,
+  matchFn = null,
+  fallback = true,
+  fromEnd = false,
+) {
   let remaining = qtyOut;
-  if (matchFn) {
+  const walk = (pred) => {
+    if (fromEnd) {
+      for (let i = layers.length - 1; i >= 0 && remaining > 0; i -= 1) {
+        const layer = layers[i];
+        if (layer.qty <= 0 || (pred && !pred(layer))) continue;
+        const take = Math.min(layer.qty, remaining);
+        layer.qty -= take;
+        remaining -= take;
+      }
+      return;
+    }
     for (const layer of layers) {
       if (remaining <= 0) break;
-      if (layer.qty <= 0 || !matchFn(layer)) continue;
+      if (layer.qty <= 0 || (pred && !pred(layer))) continue;
       const take = Math.min(layer.qty, remaining);
       layer.qty -= take;
       remaining -= take;
     }
-  }
-  if (fallback) {
-    for (const layer of layers) {
-      if (remaining <= 0) break;
-      if (layer.qty <= 0) continue;
-      const take = Math.min(layer.qty, remaining);
-      layer.qty -= take;
-      remaining -= take;
-    }
-  }
+  };
+  if (matchFn) walk(matchFn);
+  if (fallback && remaining > 0) walk(null);
   return remaining;
 }
 
@@ -85,8 +129,13 @@ function sameBatchCost(layerCost, outCost) {
   return Math.abs(snapPurchaseUnitCost(layerCost, 0) - sold) < 0.001;
 }
 
-/** Take the batch that was sold, then any other stock in that store. */
-function relieveStock(layers, qtyOut, outCost, expiry) {
+/** Take the batch that was sold, then remaining stock (FIFO oldest, LIFO newest). */
+function relieveStock(layers, qtyOut, outCost, expiry, consumeOrder = "fifo") {
+  const fromEnd = consumeOrder === "lifo";
+  if (fromEnd) {
+    consumeLayerQty(layers, qtyOut, null, true, true);
+    return;
+  }
   let left = qtyOut;
   const sold = snapPurchaseUnitCost(outCost, 0);
   if (expiry && sold > 0) {
@@ -111,13 +160,29 @@ function relieveStock(layers, qtyOut, outCost, expiry) {
   consumeLayerQty(layers, left);
 }
 
-/** Remaining stock per store + product + inbound reference_number. */
-async function buildReferenceBatchItems({
-  warehouseJoinSql,
-  productWhereSql,
-  categoryWhereSql,
+function stockStatusForQty(qty, reorderLevel) {
+  const stock = Number(qty) || 0;
+  const reorder = Number(reorderLevel) || 0;
+  if (stock <= reorder) return "Low Stock";
+  if (stock <= reorder * 1.5) return "Medium Stock";
+  return "Adequate Stock";
+}
+
+/**
+ * Remaining unsold receipt layers. Each inbound line keeps the cost stored
+ * on that receipt. A later buy or the product master price cannot restate it.
+ */
+async function buildRemainingStockItems({
+  extraWhereSql = "",
   replacements,
-  usePurchasePrice = true,
+  itemTypesSql = FG_ITEM_TYPES_SQL,
+  asOfSql = RECEIPT_AS_OF_SQL,
+  dateOrderSql = RECEIPT_DATE_ORDER_SQL,
+  consumeOrder = "fifo",
+  collapse = "cost",
+  requireNamedStore = true,
+  includeSupplier = false,
+  useSellingPrice = false,
 }) {
   const rows = await db.sequelize.query(
     `
@@ -128,14 +193,17 @@ async function buildReferenceBatchItems({
       p.unit_of_measure AS unit,
       p.category,
       p.item_type AS status,
+      p.reorder_level,
       COALESCE(p.selling_price, 0) AS selling_price,
       COALESCE(p.cost_price, 0) AS product_cost,
+      ${includeSupplier ? "s.supplier_name," : "NULL AS supplier_name,"}
       se.branchId AS branch_id,
-          COALESCE(NULLIF(TRIM(br.branch_name), ''), '') AS warehouse_name,
+      COALESCE(NULLIF(TRIM(br.branch_name), ''), '') AS warehouse_name,
       COALESCE(se.qty_in, 0) AS qty_in,
       COALESCE(se.qty_out, 0) AS qty_out,
       ${receiptGrossUnitCostSql} AS unit_cost,
       se.reference_number,
+      se.type,
       se.expiry_date,
       se.receive_date,
       se.createdAt
@@ -146,23 +214,21 @@ async function buildReferenceBatchItems({
     LEFT JOIN branches br
       ON br.id = se.branchId
       AND ${skuEq("br.facilityId", "se.facilityId")}
+    ${
+      includeSupplier
+        ? `LEFT JOIN suppliersinfo s
+      ON ${skuEq("p.supplier_id", "s.supplier_number")}
+      AND ${skuEq("p.facility_id", "s.facilityId")}`
+        : ""
+    }
     WHERE se.facilityId = :facilityId
-      AND p.item_type IN ('Finished Good', 'By-Product', 'Resalable', 'Semi Finished')
-      AND (
-        (se.receive_date IS NOT NULL AND se.receive_date <= :asOfDate)
-        OR (se.receive_date IS NULL AND DATE(se.createdAt) <= :asOfDate)
-      )
-      ${warehouseJoinSql}
-      ${productWhereSql}
-      ${categoryWhereSql}
+      AND p.item_type IN (${itemTypesSql})
+      AND ${asOfSql}
+      ${extraWhereSql}
     ORDER BY
       se.branchId ASC,
       p.sku ASC,
-      CASE
-        WHEN se.receive_date IS NOT NULL AND se.receive_date > '2000-01-01'
-        THEN se.receive_date
-        ELSE DATE(se.createdAt)
-      END ASC,
+      ${dateOrderSql} ASC,
       se.id ASC
     `,
     {
@@ -182,8 +248,7 @@ async function buildReferenceBatchItems({
     const bucket = buckets.get(key);
     const qtyIn = parseFloat(row.qty_in) || 0;
     const qtyOut = parseFloat(row.qty_out) || 0;
-    const cost =
-      parseFloat(row.unit_cost || 0) || parseFloat(row.product_cost || 0) || 0;
+    const cost = unitCostForReport(parseFloat(row.unit_cost || 0) || 0);
     const expiry =
       row.expiry_date && String(row.expiry_date).slice(0, 10) > "2000-01-01"
         ? String(row.expiry_date).slice(0, 10)
@@ -192,6 +257,7 @@ async function buildReferenceBatchItems({
     if (qtyIn > 0) {
       bucket.layers.push({
         ref: batchRefLabel(row.reference_number),
+        type: row.type,
         qty: qtyIn,
         cost,
         date: row.receive_date || row.createdAt,
@@ -199,20 +265,99 @@ async function buildReferenceBatchItems({
       });
     }
     if (qtyOut > 0) {
-      relieveStock(bucket.layers, qtyOut, cost, expiry);
+      relieveStock(bucket.layers, qtyOut, cost, expiry, consumeOrder);
     }
   }
 
   const items = [];
+  const productRollup = new Map();
+
+  const pushFgItem = (m, qty, unitCost, date, expiry) => {
+    const sell = parseFloat(m.selling_price) || 0;
+    const reportCost = useSellingPrice ? sell : unitCost;
+    items.push({
+      id: m.id,
+      product_name: m.product_name,
+      name: m.product_name,
+      sku: m.sku,
+      batch_no: m.sku,
+      reference_number: null,
+      unit: m.unit,
+      category: m.category,
+      status: m.status,
+      reorder_level: m.reorder_level,
+      supplier_name: m.supplier_name,
+      quantity: Number(qty.toFixed(4)),
+      stock_qty: Number(qty.toFixed(4)),
+      cost_per_unit: Number(reportCost.toFixed(2)),
+      unit_cost: Number(reportCost.toFixed(2)),
+      total_value: Number((qty * reportCost).toFixed(2)),
+      selling_price: sell,
+      selling_amount: Number((qty * sell).toFixed(2)),
+      branch_id: m.branch_id,
+      warehouse_name: String(m.warehouse_name || "").trim(),
+      warehouse_location: String(m.warehouse_name || "").trim(),
+      last_update: date,
+      expiry_date: expiry,
+    });
+  };
+
   for (const bucket of buckets.values()) {
     const m = bucket.meta;
-    const sell = parseFloat(m.selling_price) || 0;
-    const listCost = parseFloat(m.product_cost || 0) || 0;
+    const store = String(m.warehouse_name || "").trim();
+    const branchId = Number(m.branch_id) || 0;
+    if (requireNamedStore && (!store || store === "—" || branchId <= 0)) continue;
+
+    const remaining = bucket.layers.filter((layer) => layer.qty > 0.0001);
+    if (!remaining.length) continue;
+
+    if (collapse === "product") {
+      const sku = String(m.sku || "").trim();
+      if (!productRollup.has(sku)) {
+        productRollup.set(sku, {
+          meta: m,
+          qty: 0,
+          value: 0,
+          date: null,
+        });
+      }
+      const roll = productRollup.get(sku);
+      for (const layer of remaining) {
+        const cost = unitCostForReport(layer.cost);
+        roll.qty += layer.qty;
+        roll.value += layer.qty * cost;
+        if (layer.date && (!roll.date || new Date(layer.date) > new Date(roll.date))) {
+          roll.date = layer.date;
+        }
+      }
+      continue;
+    }
+
+    if (collapse === "average" || useSellingPrice) {
+      let qty = 0;
+      let value = 0;
+      let date = null;
+      let expiry = null;
+      for (const layer of remaining) {
+        const cost = unitCostForReport(layer.cost);
+        qty += layer.qty;
+        value += layer.qty * cost;
+        if (layer.date && (!date || new Date(layer.date) > new Date(date))) {
+          date = layer.date;
+          expiry = layer.expiry;
+        }
+      }
+      if (qty <= 0.0001) continue;
+      const unitCost = useSellingPrice
+        ? parseFloat(m.selling_price) || 0
+        : value / qty;
+      pushFgItem(m, qty, unitCost, date, expiry);
+      continue;
+    }
+
     const byAmount = new Map();
-    for (const layer of bucket.layers) {
-      if (layer.qty <= 0.0001) continue;
-      const rawCost = layer.cost > 0 ? layer.cost : listCost;
-      const cost = unitCostForReport(rawCost, listCost, usePurchasePrice);
+    for (const layer of remaining) {
+      const cost = unitCostForReport(layer.cost);
       const amountKey = Number(cost).toFixed(2);
       if (!byAmount.has(amountKey)) {
         byAmount.set(amountKey, {
@@ -229,30 +374,34 @@ async function buildReferenceBatchItems({
         agg.expiry = layer.expiry;
       }
     }
-    const store = String(m.warehouse_name || "").trim();
-    const branchId = Number(m.branch_id) || 0;
-    if (!store || store === "—" || branchId <= 0) continue;
 
     for (const agg of byAmount.values()) {
+      pushFgItem(m, agg.qty, agg.cost, agg.date, agg.expiry);
+    }
+  }
+
+  if (collapse === "product") {
+    for (const roll of productRollup.values()) {
+      if (roll.qty <= 0.0001) continue;
+      const unitCost = useSellingPrice
+        ? parseFloat(roll.meta.selling_price) || 0
+        : roll.value / roll.qty;
+      const m = roll.meta;
       items.push({
         id: m.id,
+        name: m.product_name,
         product_name: m.product_name,
         sku: m.sku,
-        batch_no: m.sku,
-        reference_number: null,
         unit: m.unit,
-        category: m.category,
         status: m.status,
-        quantity: Number(agg.qty.toFixed(4)),
-        cost_per_unit: Number(agg.cost.toFixed(2)),
-        total_value: Number((agg.qty * agg.cost).toFixed(2)),
-        selling_price: sell,
-        selling_amount: Number((agg.qty * sell).toFixed(2)),
-        branch_id: m.branch_id,
-        warehouse_name: store,
-        warehouse_location: store,
-        last_update: agg.date,
-        expiry_date: agg.expiry,
+        reorder_level: m.reorder_level,
+        category: m.category,
+        supplier_name: m.supplier_name,
+        stock_qty: Number(roll.qty.toFixed(4)),
+        unit_cost: Number(unitCost.toFixed(2)),
+        cost_per_unit: Number(unitCost.toFixed(2)),
+        total_value: Number((roll.qty * unitCost).toFixed(2)),
+        stock_status: stockStatusForQty(roll.qty, m.reorder_level),
       });
     }
   }
@@ -262,11 +411,11 @@ async function buildReferenceBatchItems({
       String(b.warehouse_name || ""),
     );
     if (store) return store;
-    const prod = String(a.product_name || "").localeCompare(
-      String(b.product_name || ""),
+    const prod = String(a.product_name || a.name || "").localeCompare(
+      String(b.product_name || b.name || ""),
     );
     if (prod) return prod;
-    return (a.cost_per_unit || 0) - (b.cost_per_unit || 0);
+    return (a.cost_per_unit || a.unit_cost || 0) - (b.cost_per_unit || b.unit_cost || 0);
   });
   return items;
 }
@@ -443,7 +592,7 @@ exports.getInventoryValuationReport = async (req, res) => {
     const {
       facilityId,
       asOfDate,
-      valuationMethod = "FIFO",
+      valuationMethod = "BATCH",
       costPriceMode = "PURCHASE",
       branchId,
       warehouseId,
@@ -493,179 +642,33 @@ exports.getInventoryValuationReport = async (req, res) => {
     else if (skuFilter) replacements.sku = skuFilter;
     if (hasCategory) replacements.category = categoryFilter;
 
-    // Raw Materials — AVCO cost computed from actual store_entries receipts.
-    // Date filter uses receive_date (transaction date) not createdAt (entry date).
-    const rawMaterialsQuery = `
-      SELECT
-        t.id,
-        t.name,
-        t.sku,
-        t.unit,
-        t.reorder_level,
-        t.category,
-        t.supplier_name,
-        t.stock_qty,
-        t.avco_cost AS unit_cost,
-        t.stock_qty * t.avco_cost AS total_value,
-        CASE
-          WHEN t.stock_qty <= t.reorder_level       THEN 'Low Stock'
-          WHEN t.stock_qty <= t.reorder_level * 1.5 THEN 'Medium Stock'
-          ELSE 'Adequate Stock'
-        END AS stock_status
-      FROM (
-        SELECT
-          p.id,
-          p.name,
-          p.sku,
-          p.unit_of_measure AS unit,
-          p.reorder_level,
-          p.category,
-          s.supplier_name,
-          COALESCE(SUM(se.qty_in), 0) - COALESCE(SUM(se.qty_out), 0) AS stock_qty,
-          CASE
-            WHEN SUM(CASE WHEN se.qty_in > 0 THEN se.qty_in ELSE 0 END) > 0
-            THEN SUM(CASE WHEN se.qty_in > 0 THEN se.qty_in * ${receiptGrossUnitCostSql} ELSE 0 END)
-                 / SUM(CASE WHEN se.qty_in > 0 THEN se.qty_in ELSE 0 END)
-            ELSE COALESCE(p.cost_price, 0)
-          END AS avco_cost
-        FROM products p
-        LEFT JOIN store_entries se
-          ON ${skuEq("se.product_id", "p.sku")}
-          AND se.facilityId = :facilityId
-          AND (
-            (se.receive_date IS NOT NULL AND se.receive_date <= :asOfDate)
-            OR (se.receive_date IS NULL AND DATE(se.createdAt) <= :asOfDate)
-          )
-          ${warehouseJoinSql}
-        LEFT JOIN suppliersinfo s
-          ON ${skuEq("p.supplier_id", "s.supplier_number")}
-          AND ${skuEq("p.facility_id", "s.facilityId")}
-        WHERE p.facility_id = :facilityId
-          AND p.item_type = 'Raw Material'
-          ${productWhereSql}
-          ${categoryWhereSql}
-        GROUP BY
-          p.id, p.name, p.sku, p.unit_of_measure, p.cost_price,
-          p.reorder_level, p.category, s.supplier_name
-      ) t
-      ORDER BY t.name
-    `;
-
-    let rawMaterials = await db.sequelize.query(rawMaterialsQuery, {
-      replacements,
-      type: db.sequelize.QueryTypes.SELECT,
-    });
-
-    // Finished Goods — AVCO cost computed from actual store_entries receipts.
-    // Uses receive_date for as-of-date filtering (not createdAt).
-    // AVCO = SUM(qty_in * cost_price) / SUM(qty_in) across all receipt lines.
-    const finishedGoodsQuery = `
-      SELECT
-        t.id,
-        t.product_name,
-        t.batch_no,
-        t.unit,
-        t.category,
-        t.status,
-        t.quantity,
-        t.avco_cost AS cost_per_unit,
-        t.list_cost,
-        t.quantity * t.avco_cost AS total_value,
-        t.quantity * t.selling_price AS selling_amount,
-        t.branch_id,
-        t.warehouse_name,
-        t.warehouse_location,
-        t.selling_price,
-        t.last_update,
-        t.expiry_date
-      FROM (
-        SELECT
-          p.id,
-          p.name AS product_name,
-          p.sku AS batch_no,
-          p.unit_of_measure AS unit,
-          p.category,
-          p.item_type AS status,
-          se.branchId AS branch_id,
-          COALESCE(MAX(br.branch_name), '') AS warehouse_name,
-          COALESCE(MAX(br.branch_name), '') AS warehouse_location,
-          COALESCE(MAX(p.selling_price), 0) AS selling_price,
-          COALESCE(p.cost_price, 0) AS list_cost,
-          MAX(
-            CASE
-              WHEN se.receive_date IS NOT NULL AND se.receive_date > '2000-01-01'
-              THEN se.receive_date
-              ELSE DATE(se.createdAt)
-            END
-          ) AS last_update,
-          COALESCE(SUM(se.qty_in), 0) - COALESCE(SUM(se.qty_out), 0) AS quantity,
-          CASE
-            WHEN SUM(CASE WHEN se.qty_in > 0 THEN se.qty_in ELSE 0 END) > 0
-            THEN SUM(CASE WHEN se.qty_in > 0 THEN se.qty_in * ${receiptGrossUnitCostSql} ELSE 0 END)
-                 / SUM(CASE WHEN se.qty_in > 0 THEN se.qty_in ELSE 0 END)
-            ELSE COALESCE(p.cost_price, 0)
-          END AS avco_cost,
-          MAX(se.expiry_date) AS expiry_date
-        FROM products p
-        INNER JOIN store_entries se
-          ON ${skuEq("se.product_id", "p.sku")}
-          AND se.facilityId = :facilityId
-          AND (
-            (se.receive_date IS NOT NULL AND se.receive_date <= :asOfDate)
-            OR (se.receive_date IS NULL AND DATE(se.createdAt) <= :asOfDate)
-          )
-          ${warehouseJoinSql}
-        LEFT JOIN branches br
-          ON br.id = se.branchId
-          AND ${skuEq("br.facilityId", "se.facilityId")}
-        WHERE p.facility_id = :facilityId
-          AND p.item_type IN ('Finished Good', 'By-Product', 'Resalable', 'Semi Finished')
-          ${productWhereSql}
-          ${categoryWhereSql}
-        GROUP BY
-          p.id, p.name, p.sku, p.cost_price, p.unit_of_measure,
-          p.category, p.item_type, se.branchId
-        HAVING quantity > 0
-      ) t
-      ORDER BY t.warehouse_name, t.product_name
-    `;
-
-    let finishedGoods = await db.sequelize.query(finishedGoodsQuery, {
-      replacements,
-      type: db.sequelize.QueryTypes.SELECT,
-    });
-
+    const extraWhereSql = `${warehouseJoinSql} ${productWhereSql} ${categoryWhereSql}`;
+    const consumeOrder = isLifoValuationMethod(valuationMethod) ? "lifo" : "fifo";
+    const useSellingPrice = isSellingValuationMethod(valuationMethod);
+    const collapseFg =
+      useSellingPrice || isAvcoValuationMethod(valuationMethod)
+        ? "average"
+        : "cost";
     const usePurchasePrice = usesPurchasePrice(costPriceMode);
 
-    if (isBatchValuationMethod(valuationMethod)) {
-      finishedGoods = await buildReferenceBatchItems({
-        warehouseJoinSql,
-        productWhereSql,
-        categoryWhereSql,
-        replacements,
-        usePurchasePrice,
-      });
-    }
-
-    finishedGoods = finishedGoods.map((item) => {
-      const list = parseFloat(item.list_cost ?? item.product_cost ?? 0) || 0;
-      const snapped = unitCostForReport(item.cost_per_unit, list, usePurchasePrice);
-      const qty = parseFloat(item.quantity) || 0;
-      const current = Number(item.cost_per_unit) || 0;
-      if (Math.abs(current - snapped) < 0.001) return item;
-      return {
-        ...item,
-        cost_per_unit: snapped,
-        total_value: Number((qty * snapped).toFixed(2)),
-      };
+    const rawMaterials = await buildRemainingStockItems({
+      extraWhereSql,
+      replacements,
+      itemTypesSql: RM_ITEM_TYPES_SQL,
+      consumeOrder,
+      collapse: "product",
+      requireNamedStore: false,
+      includeSupplier: true,
     });
 
-    finishedGoods = finishedGoods.filter((item) => {
-      const store = String(
-        item.warehouse_name || item.warehouse_location || "",
-      ).trim();
-      const branchId = Number(item.branch_id) || 0;
-      return Boolean(store) && store !== "—" && branchId > 0;
+    const finishedGoods = await buildRemainingStockItems({
+      extraWhereSql,
+      replacements,
+      itemTypesSql: FG_ITEM_TYPES_SQL,
+      consumeOrder,
+      collapse: collapseFg,
+      requireNamedStore: true,
+      useSellingPrice,
     });
 
     // Stores with no quantity as of this date are omitted from the filter.
@@ -799,80 +802,24 @@ exports.getInventoryValuationCostLayers = async (req, res) => {
     const replacements = { facilityId, asOfDate, sku };
     if (hasWarehouse) replacements.branchId = warehouseIdNum;
 
-    const itemQuery = `
+    const itemRows = await db.sequelize.query(
+      `
       SELECT
         p.id,
         p.name,
         p.sku,
         p.unit_of_measure AS unit,
-        p.item_type,
-        COALESCE(p.cost_price, 0) AS list_cost,
-        COALESCE(SUM(se.qty_in), 0) - COALESCE(SUM(se.qty_out), 0) AS stock_qty,
-        SUM(CASE WHEN se.qty_in > 0 THEN se.qty_in ELSE 0 END) AS receipt_qty,
-        SUM(CASE WHEN se.qty_in > 0 THEN se.qty_in * ${receiptGrossUnitCostSql} ELSE 0 END) AS receipt_value
+        p.item_type
       FROM products p
-      LEFT JOIN store_entries se
-        ON ${skuEq("se.product_id", "p.sku")}
-        AND se.facilityId = :facilityId
-        AND ${asOfSql}
-        ${warehouseSql}
       WHERE ${skuEq("p.sku", ":sku")}
         AND p.facility_id = :facilityId
-      GROUP BY p.id, p.name, p.sku, p.unit_of_measure, p.item_type, p.cost_price
-    `;
-
-    const layersQuery = `
-      SELECT
-        se.id,
-        COALESCE(se.receive_date, DATE(se.createdAt)) AS txn_date,
-        se.type,
-        se.reference_number,
-        se.qty_in,
-        se.cost_price,
-        se.qty_in * ${receiptGrossUnitCostSql} AS line_value,
-        se.branch_name,
-        se.source,
-        se.supplier_code
-      FROM store_entries se
-      WHERE ${skuEq("se.product_id", ":sku")}
-        AND se.facilityId = :facilityId
-        AND se.qty_in > 0
-        AND ${asOfSql}
-        ${warehouseSql}
-      ORDER BY COALESCE(se.receive_date, DATE(se.createdAt)) ASC, se.id ASC
-    `;
-
-    const byCostQuery = `
-      SELECT
-        se.type,
-        se.cost_price,
-        COUNT(*) AS line_count,
-        SUM(se.qty_in) AS qty,
-        SUM(se.qty_in * ${receiptGrossUnitCostSql}) AS value
-      FROM store_entries se
-      WHERE ${skuEq("se.product_id", ":sku")}
-        AND se.facilityId = :facilityId
-        AND se.qty_in > 0
-        AND ${asOfSql}
-        ${warehouseSql}
-      GROUP BY se.type, se.cost_price
-      ORDER BY se.cost_price ASC, se.type ASC
-    `;
-
-    const [itemRows, layers, byCost] = await Promise.all([
-      db.sequelize.query(itemQuery, {
+      LIMIT 1
+      `,
+      {
         replacements,
         type: db.sequelize.QueryTypes.SELECT,
-      }),
-      db.sequelize.query(layersQuery, {
-        replacements,
-        type: db.sequelize.QueryTypes.SELECT,
-      }),
-      db.sequelize.query(byCostQuery, {
-        replacements,
-        type: db.sequelize.QueryTypes.SELECT,
-      }),
-    ]);
+      },
+    );
 
     const item = itemRows[0] || null;
     if (!item) {
@@ -882,13 +829,7 @@ exports.getInventoryValuationCostLayers = async (req, res) => {
       });
     }
 
-    const receiptQty = parseFloat(item.receipt_qty || 0);
-    const receiptValue = parseFloat(item.receipt_value || 0);
-    const avcoCost =
-      receiptQty > 0
-        ? receiptValue / receiptQty
-        : parseFloat(item.list_cost || 0);
-    const stockQty = parseFloat(item.stock_qty || 0);
+    const consumeOrder = isLifoValuationMethod(valuationMethod) ? "lifo" : "fifo";
     const wantedRef = String(referenceNumber || "").trim();
     const wantedCostRaw = unitCost ?? costPrice;
     const wantedCost =
@@ -898,188 +839,145 @@ exports.getInventoryValuationCostLayers = async (req, res) => {
       Number.isFinite(Number(wantedCostRaw))
         ? Number(wantedCostRaw).toFixed(2)
         : "";
-    const distinctInboundCosts = new Set(
-      (byCost || []).map((row) => Number(row.cost_price || 0).toFixed(2)),
+    const wantedSnap = wantedCost
+      ? unitCostForReport(Number(wantedCost)).toFixed(2)
+      : "";
+
+    const movements = await db.sequelize.query(
+      `
+      SELECT
+        se.id,
+        COALESCE(se.receive_date, DATE(se.createdAt)) AS txn_date,
+        se.type,
+        se.reference_number,
+        COALESCE(se.qty_in, 0) AS qty_in,
+        COALESCE(se.qty_out, 0) AS qty_out,
+        ${receiptGrossUnitCostSql} AS unit_cost,
+        se.branchId AS branch_id,
+        COALESCE(br.branch_name, se.branch_name, '') AS warehouse_name
+      FROM store_entries se
+      LEFT JOIN branches br
+        ON br.id = se.branchId
+        AND ${skuEq("br.facilityId", "se.facilityId")}
+      WHERE ${skuEq("se.product_id", ":sku")}
+        AND se.facilityId = :facilityId
+        AND ${asOfSql}
+        ${warehouseSql}
+      ORDER BY
+        se.branchId ASC,
+        COALESCE(se.receive_date, DATE(se.createdAt)) ASC,
+        se.id ASC
+      `,
+      {
+        replacements,
+        type: db.sequelize.QueryTypes.SELECT,
+      },
     );
-    const useBatchLayers =
-      isBatchValuationMethod(valuationMethod) ||
-      !String(valuationMethod || "").trim() ||
-      Boolean(wantedRef) ||
-      Boolean(wantedCost) ||
-      distinctInboundCosts.size > 1;
 
-    if (useBatchLayers) {
-      const movements = await db.sequelize.query(
-        `
-        SELECT
-          se.id,
-          COALESCE(se.receive_date, DATE(se.createdAt)) AS txn_date,
-          se.type,
-          se.reference_number,
-          COALESCE(se.qty_in, 0) AS qty_in,
-          COALESCE(se.qty_out, 0) AS qty_out,
-          ${receiptGrossUnitCostSql} AS unit_cost,
-          se.cost_price,
-          se.branchId AS branch_id,
-          COALESCE(br.branch_name, se.branch_name, '') AS warehouse_name
-        FROM store_entries se
-        LEFT JOIN branches br
-          ON br.id = se.branchId
-          AND ${skuEq("br.facilityId", "se.facilityId")}
-        WHERE ${skuEq("se.product_id", ":sku")}
-          AND se.facilityId = :facilityId
-          AND ${asOfSql}
-          ${warehouseSql}
-        ORDER BY
-          se.branchId ASC,
-          COALESCE(se.receive_date, DATE(se.createdAt)) ASC,
-          se.id ASC
-        `,
-        {
-          replacements,
-          type: db.sequelize.QueryTypes.SELECT,
-        },
-      );
-
-      const buckets = new Map();
-      for (const row of movements) {
-        const branchIdKey = Number(row.branch_id) || 0;
-        if (!buckets.has(branchIdKey)) {
-          buckets.set(branchIdKey, {
-            warehouse: row.warehouse_name,
-            layers: [],
-          });
-        }
-        const bucket = buckets.get(branchIdKey);
-        const qtyIn = parseFloat(row.qty_in) || 0;
-        const qtyOut = parseFloat(row.qty_out) || 0;
-        const cost = parseFloat(row.unit_cost || row.cost_price || 0) || 0;
-        if (qtyIn > 0) {
-          bucket.layers.push({
-            ref: batchRefLabel(row.reference_number),
-            type: row.type,
-            qty: qtyIn,
-            cost,
-            date: row.txn_date,
-            warehouse: row.warehouse_name,
-          });
-        }
-        if (qtyOut > 0) {
-          relieveStock(bucket.layers, qtyOut, cost, null);
-        }
-      }
-
-      const listCost = parseFloat(item.list_cost || 0) || 0;
-      const useLayerPurchase = usesPurchasePrice(costPriceMode);
-      const wantedSnap = wantedCost
-        ? unitCostForReport(Number(wantedCost), listCost, useLayerPurchase).toFixed(2)
-        : "";
-      const remainingByAmount = new Map();
-      for (const bucket of buckets.values()) {
-        for (const layer of bucket.layers) {
-          if (layer.qty <= 0.0001) continue;
-          const costKey = unitCostForReport(layer.cost || 0, listCost, useLayerPurchase).toFixed(2);
-          if (wantedSnap && costKey !== wantedSnap) continue;
-          if (wantedRef && layer.ref !== wantedRef) continue;
-          const warehouse = layer.warehouse || bucket.warehouse || "";
-          const key = `${warehouse}|${costKey}`;
-          if (!remainingByAmount.has(key)) {
-            remainingByAmount.set(key, {
-              type: layer.type,
-              warehouse_name: warehouse,
-              qty: 0,
-              cost_price: Number(costKey),
-              value: 0,
-              txn_date: layer.date,
-            });
-          }
-          const agg = remainingByAmount.get(key);
-          agg.qty += layer.qty;
-          agg.value += layer.qty * Number(costKey);
-          if (layer.date && (!agg.txn_date || new Date(layer.date) > new Date(agg.txn_date))) {
-            agg.txn_date = layer.date;
-            agg.type = layer.type;
-          }
-        }
-      }
-
-      const remainingBatches = [...remainingByAmount.values()].map((row) => ({
-        ...row,
-        qty: Number(row.qty.toFixed(4)),
-        cost_price: Number(row.cost_price.toFixed(2)),
-        value: Number(row.value.toFixed(2)),
-      }));
-
-      const batchQty = remainingBatches.reduce((s, r) => s + r.qty, 0);
-      const batchValue = remainingBatches.reduce((s, r) => s + r.value, 0);
-      const remainingCosts = new Set(
-        remainingBatches.map((row) => Number(row.cost_price || 0).toFixed(2)),
-      );
-      const shownLayers = (layers || [])
-        .filter((row) => {
-          const costKey = unitCostForReport(row.cost_price, listCost, useLayerPurchase).toFixed(2);
-          if (wantedSnap) return costKey === wantedSnap;
-          if (wantedRef) {
-            return String(row.reference_number || "").trim() === wantedRef;
-          }
-          return remainingCosts.has(costKey);
-        })
-        .map((row) => {
-          const costKey = unitCostForReport(row.cost_price, listCost, useLayerPurchase);
-          const qty = parseFloat(row.qty_in) || 0;
-          return {
-            ...row,
-            cost_price: costKey,
-            line_value: Number((qty * costKey).toFixed(2)),
-          };
+    const buckets = new Map();
+    for (const row of movements) {
+      const branchIdKey = Number(row.branch_id) || 0;
+      if (!buckets.has(branchIdKey)) {
+        buckets.set(branchIdKey, {
+          warehouse: row.warehouse_name,
+          layers: [],
         });
-      const shownByCost = remainingBatches.map((row) => ({
-        type: row.type,
-        warehouse_name: row.warehouse_name,
-        cost_price: row.cost_price,
-        qty: row.qty,
-        value: row.value,
-      }));
-      const shownUnitCost = wantedCost
-        ? Number(wantedCost)
-        : remainingBatches[0]?.cost_price ||
-          (batchQty > 0 ? batchValue / batchQty : 0);
-
-      return res.status(200).json({
-        success: true,
-        data: {
-          item: {
-            id: item.id,
-            name: item.name,
-            sku: item.sku,
-            unit: item.unit,
-            itemType: item.item_type,
-            stockQty: batchQty,
-            unitCost: shownUnitCost,
-            totalValue: batchValue,
-            unit_cost: shownUnitCost,
-          },
-          layers: shownLayers,
-          byCost: shownByCost,
-          remainingBatches,
-          totals: {
-            receiptQty: batchQty,
-            receiptValue: batchValue,
-            avcoCost: shownUnitCost,
-            stockQty: batchQty,
-            totalValue: batchValue,
-          },
-          formula: {
-            method: "BATCH",
-            expression:
-              "Remaining stock is grouped by purchase amount. The same buy price stays on one line; a different buy price is shown separately.",
-            asOfDate,
-          },
-        },
-      });
+      }
+      const bucket = buckets.get(branchIdKey);
+      const qtyIn = parseFloat(row.qty_in) || 0;
+      const qtyOut = parseFloat(row.qty_out) || 0;
+      const cost = unitCostForReport(parseFloat(row.unit_cost || 0) || 0);
+      if (qtyIn > 0) {
+        bucket.layers.push({
+          id: row.id,
+          ref: batchRefLabel(row.reference_number),
+          type: row.type,
+          qty: qtyIn,
+          cost,
+          date: row.txn_date,
+          warehouse: row.warehouse_name,
+        });
+      }
+      if (qtyOut > 0) {
+        relieveStock(bucket.layers, qtyOut, cost, null, consumeOrder);
+      }
     }
 
-    res.status(200).json({
+    const remainingByAmount = new Map();
+    const shownLayers = [];
+    for (const bucket of buckets.values()) {
+      for (const layer of bucket.layers) {
+        if (layer.qty <= 0.0001) continue;
+        const costKey = unitCostForReport(layer.cost || 0).toFixed(2);
+        if (wantedSnap && costKey !== wantedSnap) continue;
+        if (wantedRef && layer.ref !== wantedRef) continue;
+        const warehouse = layer.warehouse || bucket.warehouse || "";
+        const key = `${warehouse}|${costKey}`;
+        if (!remainingByAmount.has(key)) {
+          remainingByAmount.set(key, {
+            type: layer.type,
+            warehouse_name: warehouse,
+            qty: 0,
+            cost_price: Number(costKey),
+            value: 0,
+            txn_date: layer.date,
+          });
+        }
+        const agg = remainingByAmount.get(key);
+        agg.qty += layer.qty;
+        agg.value += layer.qty * Number(costKey);
+        if (layer.date && (!agg.txn_date || new Date(layer.date) > new Date(agg.txn_date))) {
+          agg.txn_date = layer.date;
+          agg.type = layer.type;
+        }
+        shownLayers.push({
+          id: layer.id,
+          txn_date: layer.date,
+          type: layer.type,
+          reference_number: layer.ref === "—" ? null : layer.ref,
+          qty_in: Number(layer.qty.toFixed(4)),
+          cost_price: Number(costKey),
+          line_value: Number((layer.qty * Number(costKey)).toFixed(2)),
+          branch_name: warehouse,
+        });
+      }
+    }
+
+    const remainingBatches = [...remainingByAmount.values()].map((row) => ({
+      ...row,
+      qty: Number(row.qty.toFixed(4)),
+      cost_price: Number(row.cost_price.toFixed(2)),
+      value: Number(row.value.toFixed(2)),
+    }));
+
+    const batchQty = remainingBatches.reduce((s, r) => s + r.qty, 0);
+    const batchValue = remainingBatches.reduce((s, r) => s + r.value, 0);
+    const remainingAvco = batchQty > 0 ? batchValue / batchQty : 0;
+    const useAverage = isAvcoValuationMethod(valuationMethod);
+    const shownUnitCost = wantedCost
+      ? Number(wantedCost)
+      : useAverage
+        ? remainingAvco
+        : remainingBatches[0]?.cost_price || remainingAvco;
+    const shownByCost = useAverage
+      ? [
+          {
+            type: "remaining",
+            warehouse_name: remainingBatches[0]?.warehouse_name || "",
+            cost_price: Number(remainingAvco.toFixed(2)),
+            qty: Number(batchQty.toFixed(4)),
+            value: Number(batchValue.toFixed(2)),
+          },
+        ].filter((row) => row.qty > 0)
+      : remainingBatches.map((row) => ({
+          type: row.type,
+          warehouse_name: row.warehouse_name,
+          cost_price: row.cost_price,
+          qty: row.qty,
+          value: row.value,
+        }));
+
+    return res.status(200).json({
       success: true,
       data: {
         item: {
@@ -1088,23 +986,26 @@ exports.getInventoryValuationCostLayers = async (req, res) => {
           sku: item.sku,
           unit: item.unit,
           itemType: item.item_type,
-          stockQty,
-          unitCost: avcoCost,
-          totalValue: stockQty * avcoCost,
+          stockQty: batchQty,
+          unitCost: shownUnitCost,
+          totalValue: batchValue,
+          unit_cost: shownUnitCost,
         },
-        layers,
-        byCost,
+        layers: shownLayers,
+        byCost: shownByCost,
+        remainingBatches,
         totals: {
-          receiptQty,
-          receiptValue,
-          avcoCost,
-          stockQty,
-          totalValue: stockQty * avcoCost,
+          receiptQty: batchQty,
+          receiptValue: batchValue,
+          avcoCost: shownUnitCost,
+          stockQty: batchQty,
+          totalValue: batchValue,
         },
         formula: {
-          method: "AVCO",
-          expression:
-            "SUM(receipt qty × unit cost) ÷ SUM(receipt qty). Every quantity received up to this date is included.",
+          method: useAverage ? "AVCO" : "BATCH",
+          expression: useAverage
+            ? "Remaining unsold layers only: SUM(remaining qty × receipt cost) ÷ SUM(remaining qty). Sold receipts and the current product cost price are excluded."
+            : "Remaining stock keeps the cost stored on each unsold receipt. A later purchase is shown on its own line and does not change earlier stock.",
           asOfDate,
         },
       },
@@ -1393,7 +1294,7 @@ exports.getOperatorProductionReport = async (req, res) => {
         pr.type,
         pr.data,
         pr.notes,
-        CAST(
+        (
           COALESCE(
             JSON_UNQUOTE(JSON_EXTRACT(pr.data, '$.runMetrics.goodQty')),
             JSON_UNQUOTE(
@@ -1404,9 +1305,9 @@ exports.getOperatorProductionReport = async (req, res) => {
               )
             ),
             JSON_UNQUOTE(JSON_EXTRACT(pr.data, '$.products[0].finishedGoods[0].goodQuantity'))
-          ) AS DECIMAL(18,4)
+          ) + 0
         ) AS good_qty,
-        CAST(
+        (
           COALESCE(
             JSON_UNQUOTE(JSON_EXTRACT(pr.data, '$.runMetrics.wasteQty')),
             JSON_UNQUOTE(
@@ -1417,13 +1318,13 @@ exports.getOperatorProductionReport = async (req, res) => {
               )
             ),
             JSON_UNQUOTE(JSON_EXTRACT(pr.data, '$.products[0].finishedGoods[0].wasteQuantity'))
-          ) AS DECIMAL(18,4)
+          ) + 0
         ) AS waste_qty,
-        CAST(
+        (
           COALESCE(
             JSON_UNQUOTE(JSON_EXTRACT(pr.data, '$.runMetrics.yieldPct')),
             JSON_UNQUOTE(JSON_EXTRACT(pr.data, '$.products[0].finishedGoods[0].yieldPct'))
-          ) AS DECIMAL(10,2)
+          ) + 0
         ) AS yield_pct,
         JSON_UNQUOTE(JSON_EXTRACT(pr.data, '$.runStatus')) AS run_status,
         pr.created_by AS creator_name
@@ -2237,7 +2138,7 @@ function rmEntryDateSql() {
 
 /** RM store only — excludes WIP receive legs of material_issue / consumed. */
 function rmWarehouseConditionSql() {
-  return `LOWER(TRIM(COALESCE(se.branch_name, ''))) IN ('raw material', 'raw materials')`;
+  return `se.branch_name_norm IN ('raw material', 'raw materials')`;
 }
 
 async function queryRawMaterialsInventory({
@@ -2256,51 +2157,26 @@ async function queryRawMaterialsInventory({
   const isMovement = mode === "movement";
 
   if (!isMovement) {
-    const snapshotQuery = `
-      SELECT
-        t.id,
-        t.name,
-        t.sku,
-        t.unit,
-        t.quantity AS quantity_on_hand,
-        t.avco_cost AS cost_per_unit,
-        t.quantity * t.avco_cost AS inventory_value,
-        t.quantity AS stock_qty
-      FROM (
-        SELECT
-          p.id,
-          p.name,
-          p.sku,
-          p.unit_of_measure AS unit,
-          COALESCE(SUM(
-            CASE WHEN ${entryDateSql} <= :asOfDate THEN se.qty_in ELSE 0 END
-          ), 0) - COALESCE(SUM(
-            CASE WHEN ${entryDateSql} <= :asOfDate THEN se.qty_out ELSE 0 END
-          ), 0) AS quantity,
-          CASE
-            WHEN SUM(CASE WHEN se.qty_in > 0 AND ${entryDateSql} <= :asOfDate THEN se.qty_in ELSE 0 END) > 0
-            THEN SUM(CASE WHEN se.qty_in > 0 AND ${entryDateSql} <= :asOfDate THEN se.qty_in * ${receiptGrossUnitCostSql} ELSE 0 END)
-                 / SUM(CASE WHEN se.qty_in > 0 AND ${entryDateSql} <= :asOfDate THEN se.qty_in ELSE 0 END)
-            ELSE COALESCE(p.cost_price, 0)
-          END AS avco_cost
-        FROM products p
-        LEFT JOIN store_entries se
-          ON ${skuEq("se.product_id", "p.sku")}
-          AND se.facilityId = :facilityId
-          AND ${warehouseSql}
-        WHERE p.facility_id = :facilityId
-          AND p.item_type = 'Raw Material'
-        GROUP BY
-          p.id, p.name, p.sku, p.cost_price, p.unit_of_measure
-      ) t
-      WHERE t.quantity > 0
-      ORDER BY t.name
-    `;
-
-    return db.sequelize.query(snapshotQuery, {
+    const items = await buildRemainingStockItems({
+      extraWhereSql: `AND ${warehouseSql}`,
       replacements: { facilityId, asOfDate },
-      type: db.sequelize.QueryTypes.SELECT,
+      itemTypesSql: RM_ITEM_TYPES_SQL,
+      asOfSql: `${entryDateSql} <= :asOfDate`,
+      dateOrderSql: entryDateSql,
+      consumeOrder: "fifo",
+      collapse: "product",
+      requireNamedStore: false,
     });
+    return items.map((item) => ({
+      id: item.id,
+      name: item.name,
+      sku: item.sku,
+      unit: item.unit,
+      quantity_on_hand: item.stock_qty,
+      cost_per_unit: item.unit_cost,
+      inventory_value: item.total_value,
+      stock_qty: item.stock_qty,
+    }));
   }
 
   const inPeriod = `(${entryDateSql} >= :fromDate AND ${entryDateSql} <= :toDate)`;
@@ -2386,9 +2262,6 @@ async function queryRawMaterialsInventory({
     type: db.sequelize.QueryTypes.SELECT,
   });
 }
-
-const FG_ITEM_TYPES_SQL =
-  "'Finished Good', 'By-Product', 'Resalable', 'Semi Finished'";
 
 function fgEntryDateSql() {
   return "DATE(se.createdAt)";
@@ -2483,62 +2356,38 @@ async function queryFinishedGoodsInventory({
     : "";
 
   if (!isMovement) {
-    // Snapshot as of asOfDate
-    const snapshotQuery = `
-      SELECT
-        t.id,
-        t.product_name,
-        t.batch_no,
-        t.unit,
-        t.status,
-        t.quantity AS quantity_on_hand,
-        t.avco_cost AS cost_per_unit,
-        t.quantity * t.avco_cost AS inventory_value,
-        t.quantity,
-        ${locationOuterFields}
-        t.expiry_date
-      FROM (
-        SELECT
-          p.id,
-          p.name AS product_name,
-          p.sku AS batch_no,
-          p.unit_of_measure AS unit,
-          p.item_type AS status,
-          ${locationSelect}
-          COALESCE(SUM(
-            CASE WHEN ${entryDateSql} <= :asOfDate THEN se.qty_in ELSE 0 END
-          ), 0) - COALESCE(SUM(
-            CASE WHEN ${entryDateSql} <= :asOfDate THEN se.qty_out ELSE 0 END
-          ), 0) AS quantity,
-          CASE
-            WHEN SUM(CASE WHEN se.qty_in > 0 AND ${entryDateSql} <= :asOfDate THEN se.qty_in ELSE 0 END) > 0
-            THEN SUM(CASE WHEN se.qty_in > 0 AND ${entryDateSql} <= :asOfDate THEN se.qty_in * ${receiptGrossUnitCostSql} ELSE 0 END)
-                 / SUM(CASE WHEN se.qty_in > 0 AND ${entryDateSql} <= :asOfDate THEN se.qty_in ELSE 0 END)
-            ELSE COALESCE(p.cost_price, 0)
-          END AS avco_cost,
-          MAX(se.expiry_date) AS expiry_date
-        FROM products p
-        LEFT JOIN store_entries se
-          ON ${skuEq("se.product_id", "p.sku")}
-          AND se.facilityId = :facilityId
-          ${branchFilter}
-        ${locationJoin}
-        WHERE p.facility_id = :facilityId
-          AND p.item_type IN (${FG_ITEM_TYPES_SQL})
-        GROUP BY
-          p.id, p.name, p.sku, p.cost_price, p.unit_of_measure, p.item_type
-          ${locationGroupBy}
-      ) t
-      WHERE t.quantity > 0
-      ORDER BY ${groupByLocation ? "t.warehouse_location, " : ""}t.product_name
-    `;
-
     const replacements = { facilityId, asOfDate };
     if (branchFilter) replacements.branchId = Number(branchId) || 0;
-
-    return db.sequelize.query(snapshotQuery, {
+    const items = await buildRemainingStockItems({
+      extraWhereSql: branchFilter,
       replacements,
-      type: db.sequelize.QueryTypes.SELECT,
+      itemTypesSql: FG_ITEM_TYPES_SQL,
+      asOfSql: `${entryDateSql} <= :asOfDate`,
+      dateOrderSql: entryDateSql,
+      consumeOrder: "fifo",
+      collapse: groupByLocation ? "average" : "product",
+      requireNamedStore: false,
+    });
+    return items.map((item) => {
+      const row = {
+        id: item.id,
+        product_name: item.product_name || item.name,
+        batch_no: item.sku,
+        unit: item.unit,
+        status: item.status,
+        quantity_on_hand: item.quantity ?? item.stock_qty,
+        cost_per_unit: item.cost_per_unit ?? item.unit_cost,
+        inventory_value: item.total_value,
+        quantity: item.quantity ?? item.stock_qty,
+        expiry_date: item.expiry_date,
+      };
+      if (groupByLocation) {
+        row.branch_id = item.branch_id;
+        row.warehouse_location =
+          item.warehouse_name ||
+          (Number(item.branch_id) ? `Branch #${item.branch_id}` : "Unassigned");
+      }
+      return row;
     });
   }
 
@@ -2931,7 +2780,7 @@ exports.getProductionReport = async (req, res) => {
         pr.production_date,
         pr.batch_no,
         pr.data,
-        CAST(
+        (
           COALESCE(
             JSON_UNQUOTE(JSON_EXTRACT(pr.data, '$.runMetrics.goodQty')),
             JSON_UNQUOTE(
@@ -2942,9 +2791,9 @@ exports.getProductionReport = async (req, res) => {
               )
             ),
             JSON_UNQUOTE(JSON_EXTRACT(pr.data, '$.products[0].finishedGoods[0].goodQuantity'))
-          ) AS DECIMAL(18,4)
+          ) + 0
         ) AS good_qty,
-        CAST(
+        (
           COALESCE(
             JSON_UNQUOTE(JSON_EXTRACT(pr.data, '$.runMetrics.wasteQty')),
             JSON_UNQUOTE(
@@ -2955,7 +2804,7 @@ exports.getProductionReport = async (req, res) => {
               )
             ),
             JSON_UNQUOTE(JSON_EXTRACT(pr.data, '$.products[0].finishedGoods[0].wasteQuantity'))
-          ) AS DECIMAL(18,4)
+          ) + 0
         ) AS waste_qty
       FROM (
         SELECT *, ROW_NUMBER() OVER (
@@ -3162,8 +3011,7 @@ exports.getSalesPerProductReport = async (req, res) => {
       paymentJoin = `
         INNER JOIN sale_workflows sw
           ON sw.facility_id = :facilityId
-          AND sw.sale_code COLLATE utf8mb4_unicode_ci
-            = se.reference_number COLLATE utf8mb4_unicode_ci
+          AND sw.sale_code = se.reference_number
       `;
       if (paymentType === "cash") {
         paymentFilter =
@@ -3369,8 +3217,7 @@ exports.getSalesBySupplierReport = async (req, res) => {
       paymentJoin = `
         INNER JOIN sale_workflows sw
           ON sw.facility_id = :facilityId
-          AND sw.sale_code COLLATE utf8mb4_unicode_ci
-            = se.reference_number COLLATE utf8mb4_unicode_ci
+          AND sw.sale_code = se.reference_number
       `;
       if (paymentType === "cash") {
         paymentFilter =

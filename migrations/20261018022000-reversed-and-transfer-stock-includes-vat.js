@@ -60,10 +60,8 @@ module.exports = {
       JOIN (
         ${receiptCostSql}
       ) r
-        ON CONVERT(r.product_id USING utf8mb4) COLLATE utf8mb4_general_ci
-         = CONVERT(i.product_id USING utf8mb4) COLLATE utf8mb4_general_ci
-       AND CONVERT(r.facilityId USING utf8mb4) COLLATE utf8mb4_general_ci
-         = CONVERT(t.facility_id USING utf8mb4) COLLATE utf8mb4_general_ci
+        ON r.product_id = i.product_id
+       AND r.facilityId = t.facility_id
       SET i.cost_price = r.receipt_cost
       WHERE i.cost_price + 0.5 < r.receipt_cost
     `);

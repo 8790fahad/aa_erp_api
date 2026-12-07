@@ -120,168 +120,102 @@ function applyLiabilityClassification(rows) {
 async function fetchBalanceSheetRows(facilityId, asOfDate, options = {}) {
   const includeZeroHeadAccounts = Boolean(options.includeZeroHeadAccounts);
 
-  const sofpZeroBalanceShapeAssets = `(
-    ABS(COALESCE(SUM(gl.dr - gl.cr), 0)) > 0.005
-    OR LENGTH(TRIM(ac.code)) = 1
-    OR (LENGTH(TRIM(ac.code)) >= 3 AND MOD(LENGTH(TRIM(ac.code)), 2) = 1)
-  )`;
-
-  const sofpZeroBalanceShapeCrNormal = `(
-    ABS(COALESCE(SUM(gl.cr - gl.dr), 0)) > 0.005
-    OR LENGTH(TRIM(ac.code)) = 1
-    OR (LENGTH(TRIM(ac.code)) >= 3 AND MOD(LENGTH(TRIM(ac.code)), 2) = 1)
-  )`;
-
-  const assetHaving = includeZeroHeadAccounts
-    ? `HAVING ${sofpZeroBalanceShapeAssets}`
-    : `HAVING ABS(COALESCE(SUM(gl.dr - gl.cr), 0)) > 0.005`;
-
-  const liabilityHaving = includeZeroHeadAccounts
-    ? `HAVING ${sofpZeroBalanceShapeCrNormal}`
-    : `HAVING ABS(COALESCE(SUM(gl.cr - gl.dr), 0)) > 0.005`;
-
-  const equityHaving = includeZeroHeadAccounts
-    ? `HAVING ${sofpZeroBalanceShapeCrNormal}`
-    : `HAVING ABS(COALESCE(SUM(gl.cr - gl.dr), 0)) > 0.005`;
-
-  // Exclude balance_switch accounts from digit-based buckets; they are
-  // classified by closing net sign (debit → asset, credit → liability).
-  const excludeBalanceSwitch = `AND COALESCE(ac.reporting_behavior, 'fixed') != 'balance_switch'`;
-
-  const assetsQuery = `
-    SELECT
-      ac.code            AS account_code,
-      ac.description     AS account_name,
-      ac.category,
-      COALESCE(ac.type, ac.category) AS type,
-      ac.level           AS level,
-      ac.parent_code     AS parent_code,
-      COALESCE(SUM(gl.dr - gl.cr), 0) AS amount
-    FROM account_category ac
-    LEFT JOIN general_ledger gl
-      ON ac.code = gl.account_code
-      AND gl.facility_id = :facilityId
-      AND gl.transaction_date <= :asOfDate
-    WHERE ac.facility_id = :facilityId
-      AND ac.account_nature = 'ASSET'
-      AND ac.is_active = 1
-      ${excludeBalanceSwitch}
-    GROUP BY ac.code, ac.description, ac.category, ac.type, ac.level, ac.parent_code
-    ${assetHaving}
-    ORDER BY ac.category, ac.code
-  `;
-
-  const liabilitiesQuery = `
-    SELECT
-      ac.code            AS account_code,
-      ac.description     AS account_name,
-      ac.category,
-      COALESCE(ac.type, ac.category) AS type,
-      ac.level           AS level,
-      ac.parent_code     AS parent_code,
-      COALESCE(SUM(gl.cr - gl.dr), 0) AS amount
-    FROM account_category ac
-    LEFT JOIN general_ledger gl
-      ON ac.code = gl.account_code
-      AND gl.facility_id = :facilityId
-      AND gl.transaction_date <= :asOfDate
-    WHERE ac.facility_id = :facilityId
-      AND ac.account_nature = 'LIABILITY'
-      AND ac.is_active = 1
-      ${excludeBalanceSwitch}
-    GROUP BY ac.code, ac.description, ac.category, ac.type, ac.level, ac.parent_code
-    ${liabilityHaving}
-    ORDER BY ac.category, ac.code
-  `;
-
-  const equityQuery = `
-    SELECT
-      ac.code            AS account_code,
-      ac.description     AS account_name,
-      ac.category,
-      COALESCE(ac.type, ac.category) AS type,
-      ac.level           AS level,
-      ac.parent_code     AS parent_code,
-      COALESCE(SUM(gl.cr - gl.dr), 0) AS amount
-    FROM account_category ac
-    LEFT JOIN general_ledger gl
-      ON ac.code = gl.account_code
-      AND gl.facility_id = :facilityId
-      AND gl.transaction_date <= :asOfDate
-    WHERE ac.facility_id = :facilityId
-      AND ac.account_nature = 'EQUITY'
-      AND ac.is_active = 1
-      ${excludeBalanceSwitch}
-    GROUP BY ac.code, ac.description, ac.category, ac.type, ac.level, ac.parent_code
-    ${equityHaving}
-    ORDER BY ac.category, ac.code
-  `;
-
-  const balanceSwitchQuery = `
-    SELECT
-      ac.code            AS account_code,
-      ac.description     AS account_name,
-      ac.category,
-      COALESCE(ac.type, ac.category) AS type,
-      ac.level           AS level,
-      ac.parent_code     AS parent_code,
-      ac.account_nature  AS account_nature,
-      ac.alternate_nature AS alternate_nature,
-      COALESCE(SUM(gl.dr - gl.cr), 0) AS net_debit
-    FROM account_category ac
-    LEFT JOIN general_ledger gl
-      ON ac.code = gl.account_code
-      AND gl.facility_id = :facilityId
-      AND gl.transaction_date <= :asOfDate
-    WHERE ac.facility_id = :facilityId
-      AND ac.is_active = 1
-      AND COALESCE(ac.reporting_behavior, 'fixed') = 'balance_switch'
-    GROUP BY
-      ac.code, ac.description, ac.category, ac.type, ac.level,
-      ac.parent_code, ac.account_nature, ac.alternate_nature
-    HAVING ABS(COALESCE(SUM(gl.dr - gl.cr), 0)) > 0.005
-    ORDER BY ac.category, ac.code
-  `;
-
-  const [assets, liabilities, equity, switchRows] = await Promise.all([
-    db.sequelize.query(assetsQuery, {
-      replacements: { facilityId, asOfDate },
-      type: QueryTypes.SELECT,
-    }),
-    db.sequelize.query(liabilitiesQuery, {
-      replacements: { facilityId, asOfDate },
-      type: QueryTypes.SELECT,
-    }),
-    db.sequelize.query(equityQuery, {
-      replacements: { facilityId, asOfDate },
-      type: QueryTypes.SELECT,
-    }),
-    db.sequelize.query(balanceSwitchQuery, {
-      replacements: { facilityId, asOfDate },
-      type: QueryTypes.SELECT,
-    }),
+  const [accounts, glRows] = await Promise.all([
+    db.sequelize.query(
+      `
+        SELECT
+          code AS account_code,
+          description AS account_name,
+          category,
+          COALESCE(type, category) AS type,
+          level,
+          parent_code,
+          account_nature,
+          alternate_nature,
+          COALESCE(reporting_behavior, 'fixed') AS reporting_behavior
+        FROM account_category
+        WHERE facility_id = :facilityId
+          AND is_active = 1
+      `,
+      { replacements: { facilityId }, type: QueryTypes.SELECT },
+    ),
+    db.sequelize.query(
+      `
+        SELECT account_code, SUM(dr) AS total_dr, SUM(cr) AS total_cr
+        FROM general_ledger
+        WHERE facility_id = :facilityId
+          AND transaction_date <= :asOfDate
+        GROUP BY account_code
+      `,
+      { replacements: { facilityId, asOfDate }, type: QueryTypes.SELECT },
+    ),
   ]);
 
-  // Dual-nature (VAT/clearing): net debit → asset side; net credit → liability.
-  for (const row of switchRows || []) {
-    const netDebit = parseFloat(row.net_debit) || 0;
+  const glByCode = new Map(
+    (glRows || []).map((row) => [String(row.account_code || "").trim(), row]),
+  );
+
+  const keepZeroHead = (code) => {
+    const c = String(code || "").trim();
+    return (
+      c.length === 1 ||
+      (c.length >= 3 && c.length % 2 === 1)
+    );
+  };
+
+  const assets = [];
+  const liabilities = [];
+  const equity = [];
+
+  for (const ac of accounts || []) {
+    const gl = glByCode.get(String(ac.account_code || "").trim());
+    const dr = parseFloat(gl?.total_dr || 0) || 0;
+    const cr = parseFloat(gl?.total_cr || 0) || 0;
+    const assetAmt = dr - cr;
+    const creditAmt = cr - dr;
+    const nature = String(ac.account_nature || "").toUpperCase();
+    const behavior = String(ac.reporting_behavior || "fixed");
     const base = {
-      account_code: row.account_code,
-      account_name: row.account_name,
-      category: row.category,
-      type: row.type,
-      level: row.level,
-      parent_code: row.parent_code,
-      reporting_behavior: "balance_switch",
+      account_code: ac.account_code,
+      account_name: ac.account_name,
+      category: ac.category,
+      type: ac.type,
+      level: ac.level,
+      parent_code: ac.parent_code,
     };
-    if (netDebit > 0.005) {
-      assets.push({ ...base, amount: netDebit, effective_nature: "ASSET" });
-    } else if (netDebit < -0.005) {
-      liabilities.push({
-        ...base,
-        amount: Math.abs(netDebit),
-        effective_nature: "LIABILITY",
-      });
+
+    if (behavior === "balance_switch") {
+      if (assetAmt > 0.005) {
+        assets.push({
+          ...base,
+          amount: assetAmt,
+          reporting_behavior: "balance_switch",
+          effective_nature: "ASSET",
+        });
+      } else if (assetAmt < -0.005) {
+        liabilities.push({
+          ...base,
+          amount: Math.abs(assetAmt),
+          reporting_behavior: "balance_switch",
+          effective_nature: "LIABILITY",
+        });
+      }
+      continue;
+    }
+
+    const keepZero = includeZeroHeadAccounts && keepZeroHead(ac.account_code);
+    if (nature === "ASSET" && (Math.abs(assetAmt) > 0.005 || keepZero)) {
+      assets.push({ ...base, amount: assetAmt });
+    } else if (
+      nature === "LIABILITY" &&
+      (Math.abs(creditAmt) > 0.005 || keepZero)
+    ) {
+      liabilities.push({ ...base, amount: creditAmt });
+    } else if (
+      nature === "EQUITY" &&
+      (Math.abs(creditAmt) > 0.005 || keepZero)
+    ) {
+      equity.push({ ...base, amount: creditAmt });
     }
   }
 
@@ -758,19 +692,21 @@ exports.getTrialBalance = async (req, res) => {
         ac.alternate_nature AS alternate_nature,
         COALESCE(ac.reporting_behavior, 'fixed') AS reporting_behavior,
         ac.level           AS level,
-        COALESCE(SUM(gl.dr), 0) AS total_debit,
-        COALESCE(SUM(gl.cr), 0) AS total_credit
+        COALESCE(gl.total_debit, 0) AS total_debit,
+        COALESCE(gl.total_credit, 0) AS total_credit
       FROM account_category ac
-      LEFT JOIN general_ledger gl
-        ON  gl.account_code    = ac.code
-        AND gl.facility_id     = :facilityId
-        AND gl.transaction_date <= :asOfDate
+      LEFT JOIN (
+        SELECT
+          account_code,
+          SUM(dr) AS total_debit,
+          SUM(cr) AS total_credit
+        FROM general_ledger
+        WHERE facility_id = :facilityId
+          AND transaction_date <= :asOfDate
+        GROUP BY account_code
+      ) gl ON gl.account_code = ac.code
       WHERE ac.facility_id = :facilityId
         AND ac.is_active   = 1
-      GROUP BY
-        ac.code, ac.parent_code, ac.description,
-        ac.type, ac.category, ac.account_nature, ac.alternate_nature,
-        ac.reporting_behavior, ac.level
     `;
 
     const allAccounts = await db.sequelize.query(allAccountsQuery, {
@@ -781,21 +717,28 @@ exports.getTrialBalance = async (req, res) => {
     // ── 2. Find GL entries that have no matching account_category ──────────
     const unmatchedQuery = `
       SELECT
-        gl.account_code,
-        SUM(gl.dr)  AS total_debit,
-        SUM(gl.cr)  AS total_credit,
-        COUNT(*)    AS transaction_count
-      FROM general_ledger gl
+        g.account_code,
+        g.total_debit,
+        g.total_credit,
+        g.transaction_count
+      FROM (
+        SELECT
+          account_code,
+          SUM(dr) AS total_debit,
+          SUM(cr) AS total_credit,
+          COUNT(*) AS transaction_count
+        FROM general_ledger
+        WHERE facility_id = :facilityId
+          AND transaction_date <= :asOfDate
+          AND account_code IS NOT NULL
+          AND account_code != ''
+        GROUP BY account_code
+      ) g
       LEFT JOIN account_category ac
-        ON  ac.code        = gl.account_code
+        ON ac.code = g.account_code
         AND ac.facility_id = :facilityId
-      WHERE gl.facility_id        = :facilityId
-        AND gl.transaction_date  <= :asOfDate
-        AND gl.account_code IS NOT NULL
-        AND gl.account_code  != ''
-        AND ac.code IS NULL
-      GROUP BY gl.account_code
-      HAVING SUM(gl.dr) > 0 OR SUM(gl.cr) > 0
+      WHERE ac.code IS NULL
+        AND (g.total_debit > 0 OR g.total_credit > 0)
     `;
 
     const unmatchedTransactions = await db.sequelize.query(unmatchedQuery, {
@@ -1087,24 +1030,13 @@ exports.getTrialBalance = async (req, res) => {
       .map((code) => buildNode(code))
       .filter(Boolean);
 
-    // ── 9. Grand totals straight from GL (no double-counting) ─────────────
-    const grandTotalQuery = `
-      SELECT
-        COALESCE(SUM(dr), 0) AS total_debit,
-        COALESCE(SUM(cr), 0) AS total_credit
-      FROM general_ledger
-      WHERE facility_id        = :facilityId
-        AND transaction_date  <= :asOfDate
-        AND account_code IS NOT NULL
-        AND account_code != ''
-    `;
-    const [grandRow] = await db.sequelize.query(grandTotalQuery, {
-      replacements: { facilityId, asOfDate },
-      type: QueryTypes.SELECT,
+    // ── 9. Grand totals from the same per-account rollup (no second GL scan)
+    let grandTotalDebit = 0;
+    let grandTotalCredit = 0;
+    byCode.forEach((node) => {
+      grandTotalDebit += parseFloat(node.total_debit || 0) || 0;
+      grandTotalCredit += parseFloat(node.total_credit || 0) || 0;
     });
-
-    const grandTotalDebit  = parseFloat(grandRow?.total_debit  || 0);
-    const grandTotalCredit = parseFloat(grandRow?.total_credit || 0);
 
     // Leaf nets, plus a parent's own GL when it also has children.
     // Posting to a group head (e.g. 800200) was dropped from totals before.
@@ -1580,12 +1512,10 @@ exports.getIncomeStatement = async (req, res) => {
 
     // ── 9. EPS — profit after tax ÷ issued shares (from equity share capital GL) ──
     const PAR_VALUE = 1;
-    const shareCapital = await fetchShareCapitalForEps(facilityId, endDate);
-    const preferenceDividends = await fetchPreferenceDividends(
-      facilityId,
-      startDate,
-      endDate,
-    );
+    const [shareCapital, preferenceDividends] = await Promise.all([
+      fetchShareCapitalForEps(facilityId, endDate),
+      fetchPreferenceDividends(facilityId, startDate, endDate),
+    ]);
     const epsPackage = computeEpsPackage(
       profitAfterTax,
       shareCapital,
@@ -1853,7 +1783,7 @@ function classifySection(accountNature, rawType, subcategory, plLine) {
 // ─────────────────────────────────────────────────────────────────────────────
 exports.getIncomeStatement = async (req, res) => {
   try {
-    const { facilityId, fromDate, toDate } = req.body;
+    const { facilityId, fromDate, toDate, includeGlEntries } = req.body;
 
     if (!facilityId) {
       return res.status(400).json({ success: false, message: "facilityId is required" });
@@ -1873,58 +1803,96 @@ exports.getIncomeStatement = async (req, res) => {
     }
     const endDate = toDate || new Date().toISOString().slice(0, 10);
 
-    // ── 2. Fetch note-group headers (display=0, non-root) ────────────────────
-    // Each of these becomes one line on the FACE of the report with a Note ref.
-    const noteGroups = await db.sequelize.query(
-      `SELECT
-         code,
-         parent_code,
-         description,
-         type          AS account_type,
-         subcategory,
-         account_nature,
-         pl_line
-       FROM account_category
-       WHERE facility_id    = :facilityId
-         AND account_nature IN ('REVENUE', 'EXPENSE')
-         AND display        = 0
-         AND parent_code   != '0'
-         AND is_active      = 1
-       ORDER BY code ASC`,
-      { replacements: { facilityId }, type: QueryTypes.SELECT }
-    );
+    // ── 2–3. Chart headers + period GL totals (no row-level CoA join)
+    const [noteGroups, plAccounts, glPeriod] = await Promise.all([
+      db.sequelize.query(
+        `SELECT
+           code,
+           parent_code,
+           description,
+           type          AS account_type,
+           subcategory,
+           account_nature,
+           pl_line
+         FROM account_category
+         WHERE facility_id    = :facilityId
+           AND account_nature IN ('REVENUE', 'EXPENSE')
+           AND display        = 0
+           AND parent_code   != '0'
+           AND is_active      = 1
+         ORDER BY code ASC`,
+        { replacements: { facilityId }, type: QueryTypes.SELECT },
+      ),
+      db.sequelize.query(
+        `SELECT
+           code,
+           parent_code,
+           description,
+           type,
+           subcategory,
+           account_nature,
+           pl_line
+         FROM account_category
+         WHERE facility_id    = :facilityId
+           AND account_nature IN ('REVENUE', 'EXPENSE')
+           AND display        = 1
+           AND is_active      = 1
+         ORDER BY code ASC`,
+        { replacements: { facilityId }, type: QueryTypes.SELECT },
+      ),
+      db.sequelize.query(
+        `SELECT account_code, type, SUM(dr) AS dr, SUM(cr) AS cr
+         FROM general_ledger
+         WHERE facility_id = :facilityId
+           AND transaction_date BETWEEN :startDate AND :endDate
+           AND type != 'opening_balance'
+         GROUP BY account_code, type`,
+        { replacements: { facilityId, startDate, endDate }, type: QueryTypes.SELECT },
+      ),
+    ]);
 
-    // ── 3. Fetch line-item balances for the period (one query) ───────────────
-    const plAmount = plAccountAmountSql();
-    const lineItems = await db.sequelize.query(
-      `SELECT
-         ac.code                              AS account_code,
-         ac.parent_code                       AS note_group_code,
-         ac.description                       AS account_name,
-         ac.type                              AS account_type,
-         ac.subcategory,
-         ac.account_nature,
-         ac.pl_line,
-         ${plAmount.crNet}                   AS cr_net,
-         ${plAmount.drNet}                   AS dr_net,
-         ${plAmount.totalDr}                 AS total_dr,
-         ${plAmount.totalCr}                 AS total_cr
-       FROM account_category ac
-       LEFT JOIN general_ledger gl
-         ON  gl.account_code     = ac.code
-         AND gl.facility_id      = :facilityId
-         AND gl.transaction_date BETWEEN :startDate AND :endDate
-         AND gl.type             != 'opening_balance'
-       WHERE ac.facility_id    = :facilityId
-         AND ac.account_nature IN ('REVENUE', 'EXPENSE')
-         AND ac.display        = 1
-         AND ac.is_active      = 1
-       GROUP BY
-         ac.code, ac.parent_code, ac.description, ac.type,
-         ac.subcategory, ac.account_nature, ac.pl_line
-       ORDER BY ac.code ASC`,
-      { replacements: { facilityId, startDate, endDate }, type: QueryTypes.SELECT }
+    const acByCode = new Map(
+      (plAccounts || []).map((row) => [String(row.code || "").trim(), row]),
     );
+    const totalsByCode = new Map();
+    let salesOnOther = 0;
+    let cogsOnOther = 0;
+    for (const row of glPeriod || []) {
+      const code = String(row.account_code || "").trim();
+      const type = String(row.type || "").toLowerCase();
+      const dr = parseFloat(row.dr || 0) || 0;
+      const cr = parseFloat(row.cr || 0) || 0;
+      const ac = acByCode.get(code);
+      const nature = String(ac?.account_nature || "").toUpperCase();
+      if (type === "revenue" && nature !== "REVENUE") salesOnOther += cr - dr;
+      if (type === "expenses" && nature && nature !== "EXPENSE") {
+        cogsOnOther += dr - cr;
+      }
+      if (!ac || type === "inventory") continue;
+      const cur = totalsByCode.get(code) || { dr: 0, cr: 0 };
+      cur.dr += dr;
+      cur.cr += cr;
+      totalsByCode.set(code, cur);
+    }
+    const lineItems = (plAccounts || []).map((ac) => {
+      const t = totalsByCode.get(String(ac.code || "").trim()) || {
+        dr: 0,
+        cr: 0,
+      };
+      return {
+        account_code: ac.code,
+        note_group_code: ac.parent_code,
+        account_name: ac.description,
+        account_type: ac.type,
+        subcategory: ac.subcategory,
+        account_nature: ac.account_nature,
+        pl_line: ac.pl_line,
+        cr_net: t.cr - t.dr,
+        dr_net: t.dr - t.cr,
+        total_dr: t.dr,
+        total_cr: t.cr,
+      };
+    });
 
     // ── 4. Build note-group map ──────────────────────────────────────────────
     const noteGroupMap = {};
@@ -2010,25 +1978,8 @@ exports.getIncomeStatement = async (req, res) => {
       if (bucket) bucket.push(grp);
     }
 
-    const misplacedAmount = misplacedPlSql();
-    const [misplaced] = await db.sequelize.query(
-      `SELECT
-         ${misplacedAmount.sales} AS sales_on_other,
-         ${misplacedAmount.cogs} AS cogs_on_other
-       FROM general_ledger gl
-       LEFT JOIN account_category ac
-         ON ac.code = gl.account_code
-        AND ac.facility_id = gl.facility_id
-       WHERE gl.facility_id = :facilityId
-         AND gl.transaction_date BETWEEN :startDate AND :endDate
-         AND IFNULL(gl.type, '') != 'opening_balance'`,
-      {
-        replacements: { facilityId, startDate, endDate },
-        type: QueryTypes.SELECT,
-      },
-    );
-    const salesOnOther = parseFloat(misplaced?.sales_on_other || 0);
-    const cogsOnOther = parseFloat(misplaced?.cogs_on_other || 0);
+    salesOnOther = parseFloat(salesOnOther || 0) || 0;
+    cogsOnOther = parseFloat(cogsOnOther || 0) || 0;
     if (Math.abs(salesOnOther) > 0.005) {
       sections.turnover.push({
         noteGroupCode: "sales-on-other",
@@ -2116,12 +2067,10 @@ exports.getIncomeStatement = async (req, res) => {
 
     // ── 9. EPS — profit after tax ÷ issued shares (from equity share capital GL) ──
     const PAR_VALUE = 1;
-    const shareCapital = await fetchShareCapitalForEps(facilityId, endDate);
-    const preferenceDividends = await fetchPreferenceDividends(
-      facilityId,
-      startDate,
-      endDate,
-    );
+    const [shareCapital, preferenceDividends] = await Promise.all([
+      fetchShareCapitalForEps(facilityId, endDate),
+      fetchPreferenceDividends(facilityId, startDate, endDate),
+    ]);
     const epsPackage = computeEpsPackage(
       profitAfterTax,
       shareCapital,
@@ -2143,12 +2092,18 @@ exports.getIncomeStatement = async (req, res) => {
         ),
       ),
     ];
-    const glEntries = await fetchIncomeStatementGlEntries(
-      facilityId,
-      startDate,
-      endDate,
-      noteAccountCodes,
-    );
+    const wantGlEntries =
+      includeGlEntries === true ||
+      includeGlEntries === 1 ||
+      String(includeGlEntries || "").toLowerCase() === "true";
+    const glEntries = wantGlEntries
+      ? await fetchIncomeStatementGlEntries(
+          facilityId,
+          startDate,
+          endDate,
+          noteAccountCodes,
+        )
+      : [];
     for (const note of notes) {
       const codes = new Set(
         note.items.map((i) => i.accountCode).filter((code) => code),
@@ -2333,24 +2288,33 @@ async function fetchIncomeStatementGlEntries(
 
 /** Share capital balance for EPS (equity share_capital subcategory or description match). */
 async function fetchShareCapitalForEps(facilityId, endDate) {
-  const [row] = await db.sequelize.query(
-    `SELECT COALESCE(SUM(gl.cr - gl.dr), 0) AS share_capital
-     FROM account_category ac
-     JOIN general_ledger gl
-       ON  gl.account_code = ac.code
-       AND gl.facility_id  = :facilityId
-       AND gl.transaction_date <= :endDate
-     WHERE ac.facility_id    = :facilityId
-       AND ac.account_nature = 'EQUITY'
-       AND ac.display        = 1
-       AND ac.is_active      = 1
+  const accounts = await db.sequelize.query(
+    `SELECT code
+     FROM account_category
+     WHERE facility_id = :facilityId
+       AND account_nature = 'EQUITY'
+       AND display = 1
+       AND is_active = 1
        AND (
-         ac.subcategory IN ('share_capital', 'ordinary_share_capital')
-         OR LOWER(TRIM(ac.description)) LIKE '%share capital%'
-         OR LOWER(TRIM(ac.description)) LIKE '%ordinary share%'
+         subcategory IN ('share_capital', 'ordinary_share_capital')
+         OR LOWER(TRIM(description)) LIKE '%share capital%'
+         OR LOWER(TRIM(description)) LIKE '%ordinary share%'
        )`,
     {
-      replacements: { facilityId: String(facilityId), endDate },
+      replacements: { facilityId: String(facilityId) },
+      type: QueryTypes.SELECT,
+    },
+  );
+  const codes = [...new Set((accounts || []).map((a) => a.code).filter(Boolean))];
+  if (!codes.length) return 0;
+  const [row] = await db.sequelize.query(
+    `SELECT COALESCE(SUM(cr - dr), 0) AS share_capital
+     FROM general_ledger
+     WHERE facility_id = :facilityId
+       AND transaction_date <= :endDate
+       AND account_code IN (:codes)`,
+    {
+      replacements: { facilityId: String(facilityId), endDate, codes },
       type: QueryTypes.SELECT,
     },
   );
@@ -2358,20 +2322,29 @@ async function fetchShareCapitalForEps(facilityId, endDate) {
 }
 
 async function fetchPreferenceDividends(facilityId, startDate, endDate) {
-  const [row] = await db.sequelize.query(
-    `SELECT COALESCE(SUM(gl.dr - gl.cr), 0) AS preference_dividends
-     FROM account_category ac
-     JOIN general_ledger gl
-       ON  gl.account_code = ac.code
-       AND gl.facility_id  = :facilityId
-       AND gl.transaction_date BETWEEN :startDate AND :endDate
-       AND gl.type   != 'opening_balance'
-     WHERE ac.facility_id    = :facilityId
-       AND ac.subcategory    = 'preference_dividends'
-       AND ac.display        = 1
-       AND ac.is_active      = 1`,
+  const accounts = await db.sequelize.query(
+    `SELECT code
+     FROM account_category
+     WHERE facility_id = :facilityId
+       AND subcategory = 'preference_dividends'
+       AND display = 1
+       AND is_active = 1`,
     {
-      replacements: { facilityId: String(facilityId), startDate, endDate },
+      replacements: { facilityId: String(facilityId) },
+      type: QueryTypes.SELECT,
+    },
+  );
+  const codes = [...new Set((accounts || []).map((a) => a.code).filter(Boolean))];
+  if (!codes.length) return 0;
+  const [row] = await db.sequelize.query(
+    `SELECT COALESCE(SUM(dr - cr), 0) AS preference_dividends
+     FROM general_ledger
+     WHERE facility_id = :facilityId
+       AND transaction_date BETWEEN :startDate AND :endDate
+       AND type != 'opening_balance'
+       AND account_code IN (:codes)`,
+    {
+      replacements: { facilityId: String(facilityId), startDate, endDate, codes },
       type: QueryTypes.SELECT,
     },
   );
@@ -2474,15 +2447,22 @@ exports.getStatementOfFinancialPosition = async (req, res) => {
     const netIncomeQuery = `
       SELECT
         COALESCE(SUM(
-          ${revenueLineSql("UPPER(ac.account_nature) = 'REVENUE'")}
-          - ${expenseLineSql("UPPER(ac.account_nature) = 'EXPENSE'")}
+          CASE
+            WHEN UPPER(IFNULL(ac.account_nature, '')) IN ('REVENUE', 'EXPENSE')
+            THEN gl.total_cr - gl.total_dr
+            ELSE 0
+          END
         ), 0) AS net_income
-      FROM general_ledger gl
-      LEFT JOIN account_category ac
+      FROM (
+        SELECT account_code, SUM(dr) AS total_dr, SUM(cr) AS total_cr
+        FROM general_ledger
+        WHERE facility_id = :facilityId
+          AND transaction_date <= :asOfDate
+        GROUP BY account_code
+      ) gl
+      INNER JOIN account_category ac
         ON ac.code = gl.account_code
-       AND ac.facility_id = gl.facility_id
-      WHERE gl.facility_id = :facilityId
-        AND gl.transaction_date <= :asOfDate
+       AND ac.facility_id = :facilityId
     `;
 
     const [[ni1Raw], [ni2Raw]] = await Promise.all([

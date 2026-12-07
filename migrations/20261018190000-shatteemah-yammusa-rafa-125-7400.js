@@ -19,10 +19,8 @@ module.exports = {
     await seq.query(`
       UPDATE general_ledger gl
       JOIN store_entries se
-        ON CONVERT(se.reference_number USING utf8mb4) COLLATE utf8mb4_general_ci
-         = CONVERT(gl.reference_number USING utf8mb4) COLLATE utf8mb4_general_ci
-       AND CONVERT(se.facilityId USING utf8mb4) COLLATE utf8mb4_general_ci
-         = CONVERT(gl.facility_id USING utf8mb4) COLLATE utf8mb4_general_ci
+        ON se.reference_number = gl.reference_number
+       AND se.facilityId = gl.facility_id
       JOIN branches b
         ON b.id = se.branchId
        AND b.branch_name IN (${branches})
@@ -67,10 +65,8 @@ module.exports = {
     await seq.query(`
       UPDATE store_entries other
       JOIN store_entries known
-        ON CONVERT(known.reference_number USING utf8mb4) COLLATE utf8mb4_general_ci
-         = CONVERT(other.reference_number USING utf8mb4) COLLATE utf8mb4_general_ci
-       AND CONVERT(known.facilityId USING utf8mb4) COLLATE utf8mb4_general_ci
-         = CONVERT(other.facilityId USING utf8mb4) COLLATE utf8mb4_general_ci
+        ON known.reference_number = other.reference_number
+       AND known.facilityId = other.facilityId
        AND known.product_id = other.product_id
        AND known.id <> other.id
       JOIN branches b

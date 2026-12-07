@@ -15,7 +15,7 @@ WITH latest_prices AS (
             ORDER BY `se`.`expiry_date` DESC, `se`.`id` DESC
         ) AS `rn` 
     FROM `store_entries` `se` 
-    WHERE `se`.`branch_name` = 'for sales'
+    WHERE `se`.`branch_name_norm` IN ('for sales', 'for sale', 'resalable', 'finished good')
 )
 SELECT 
     `p`.`sku` AS `sku`,
@@ -44,7 +44,7 @@ SELECT
         COALESCE(`lp`.`selling_price`, `p`.`selling_price`, 0)
     ) AS `id`
 FROM `products` `p` 
-LEFT JOIN `store_entries` `se` ON (`se`.`product_id` = `p`.`sku` AND `se`.`branch_name` = 'for sales') 
+LEFT JOIN `store_entries` `se` ON (`se`.`product_id` = `p`.`sku` AND `se`.`branch_name_norm` IN ('for sales', 'for sale', 'resalable', 'finished good')) 
 LEFT JOIN `product_multipliers` `pm` ON (`se`.`multiplier_id` = `pm`.`id`) 
 LEFT JOIN `latest_prices` `lp` ON (`lp`.`product_id` = `p`.`sku` AND `lp`.`rn` = 1) 
 WHERE `p`.`status` = 'Active' 

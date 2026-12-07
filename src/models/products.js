@@ -59,7 +59,7 @@ module.exports = (sequelize, DataTypes) => {
       facility_id: {
         type: DataTypes.STRING(50),
         allowNull: false,
-        collate: "latin1_swedish_ci", // ✅ collation set here
+        collate: "utf8mb4_unicode_ci",
         references: {
           model: "business", // table name must match exactly
           key: "id",

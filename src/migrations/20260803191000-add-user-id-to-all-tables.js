@@ -78,10 +78,10 @@ module.exports = {
       if (source) {
         await queryInterface.sequelize.query(
           `UPDATE ${qName(table)}
-           SET user_id = CAST(${qName(source)} AS CHAR)
+           SET user_id = CONCAT(${qName(source)})
            WHERE user_id IS NULL
              AND ${qName(source)} IS NOT NULL
-             AND CAST(${qName(source)} AS CHAR) != ''`,
+             AND CONCAT(${qName(source)}) != ''`,
         );
       }
     }

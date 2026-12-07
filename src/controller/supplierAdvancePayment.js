@@ -104,12 +104,9 @@ async function loadFacilityPersonMap(facilityId) {
          u.code
        FROM membership m
        LEFT JOIN users u
-         ON TRIM(CONVERT(u.email USING utf8mb4)) COLLATE utf8mb4_unicode_ci
-          = TRIM(CONVERT(m.email USING utf8mb4)) COLLATE utf8mb4_unicode_ci
-         OR TRIM(CONVERT(u.id USING utf8mb4)) COLLATE utf8mb4_unicode_ci
-          = TRIM(CONVERT(m.user_id USING utf8mb4)) COLLATE utf8mb4_unicode_ci
-       WHERE TRIM(CONVERT(m.business_id USING utf8mb4)) COLLATE utf8mb4_unicode_ci
-           = TRIM(CONVERT(:facilityId USING utf8mb4)) COLLATE utf8mb4_unicode_ci`,
+         ON TRIM(u.email) = TRIM(m.email)
+         OR TRIM(u.id) = TRIM(m.user_id)
+       WHERE TRIM(m.business_id) = TRIM(:facilityId)`,
       {
         replacements: { facilityId: fid },
         type: db.sequelize.QueryTypes.SELECT,
@@ -124,8 +121,7 @@ async function loadFacilityPersonMap(facilityId) {
     const users = await db.sequelize.query(
       `SELECT id, firstname, lastname, username, email, code
        FROM users
-       WHERE TRIM(CONVERT(facilityId USING utf8mb4)) COLLATE utf8mb4_unicode_ci
-           = TRIM(CONVERT(:facilityId USING utf8mb4)) COLLATE utf8mb4_unicode_ci`,
+       WHERE TRIM(facilityId) = TRIM(:facilityId)`,
       {
         replacements: { facilityId: fid },
         type: db.sequelize.QueryTypes.SELECT,
@@ -141,8 +137,7 @@ async function loadFacilityPersonMap(facilityId) {
       `SELECT userId, user_id, employeeId,
               firstName AS firstname, lastName AS lastname
        FROM employees
-       WHERE TRIM(CONVERT(facilityId USING utf8mb4)) COLLATE utf8mb4_unicode_ci
-           = TRIM(CONVERT(:facilityId USING utf8mb4)) COLLATE utf8mb4_unicode_ci`,
+       WHERE TRIM(facilityId) = TRIM(:facilityId)`,
       {
         replacements: { facilityId: fid },
         type: db.sequelize.QueryTypes.SELECT,
@@ -170,9 +165,9 @@ async function resolvePayerNames(userIds, facilityId) {
     const users = await db.sequelize.query(
       `SELECT id, firstname, lastname, username, email, code
        FROM users
-       WHERE TRIM(CONVERT(id USING utf8mb4)) COLLATE utf8mb4_unicode_ci IN (:ids)
-          OR TRIM(CONVERT(username USING utf8mb4)) COLLATE utf8mb4_unicode_ci IN (:ids)
-          OR TRIM(CONVERT(code USING utf8mb4)) COLLATE utf8mb4_unicode_ci IN (:ids)`,
+       WHERE TRIM(id) IN (:ids)
+          OR TRIM(username) IN (:ids)
+          OR TRIM(code) IN (:ids)`,
       {
         replacements: { ids: missing },
         type: db.sequelize.QueryTypes.SELECT,
@@ -202,7 +197,7 @@ async function userCanSeeAllPayBills(facilityId, userId) {
       `SELECT functionalities, role
        FROM membership
        WHERE business_id = :facilityId
-         AND CAST(user_id AS CHAR) = CAST(:userId AS CHAR)
+         AND user_id = :userId
        LIMIT 1`,
       {
         replacements: { facilityId, userId: uid },
@@ -254,8 +249,7 @@ async function getAccruedSupplierAdvance(facilityId, supplierNo, transaction) {
            SELECT COALESCE(SUM(gl.dr), 0) - COALESCE(SUM(gl.cr), 0)
            FROM general_ledger gl
            WHERE gl.facility_id = :facilityId
-             AND CONVERT(gl.reference_number USING utf8mb4) COLLATE utf8mb4_unicode_ci
-               = CONVERT(i.invoice_ref USING utf8mb4) COLLATE utf8mb4_unicode_ci
+             AND gl.reference_number = i.invoice_ref
              AND LOWER(gl.type) IN ('accrued', 'advance')
              AND (
                gl.transaction_ref = :supplierNo
@@ -280,8 +274,7 @@ async function getAccruedSupplierAdvance(facilityId, supplierNo, transaction) {
          ) refs
          GROUP BY ref_no
        ) se
-         ON CONVERT(se.cheque_no USING utf8mb4) COLLATE utf8mb4_unicode_ci
-          = CONVERT(i.invoice_ref USING utf8mb4) COLLATE utf8mb4_unicode_ci
+         ON se.cheque_no = i.invoice_ref
        LEFT JOIN (
          SELECT credit_note_number, SUM(amount) AS applied
          FROM credit_note_applications
@@ -289,8 +282,7 @@ async function getAccruedSupplierAdvance(facilityId, supplierNo, transaction) {
            AND UPPER(invoice_ref) <> 'ADVANCE'
          GROUP BY credit_note_number
        ) app
-         ON CONVERT(app.credit_note_number USING utf8mb4) COLLATE utf8mb4_unicode_ci
-          = CONVERT(i.invoice_ref USING utf8mb4) COLLATE utf8mb4_unicode_ci
+         ON app.credit_note_number = i.invoice_ref
        WHERE i.facility_id = :facilityId
          AND i.type = 'purchase'
          AND i.invoice_ref LIKE 'CN-S%'
@@ -369,8 +361,7 @@ async function getOpenVendorCredits(facilityId, supplierNo, transaction) {
        ) refs
        GROUP BY ref_no
      ) se
-       ON CONVERT(se.cheque_no USING utf8mb4) COLLATE utf8mb4_unicode_ci
-        = CONVERT(i.invoice_ref USING utf8mb4) COLLATE utf8mb4_unicode_ci
+       ON se.cheque_no = i.invoice_ref
      LEFT JOIN (
        SELECT credit_note_number, SUM(amount) AS applied
        FROM credit_note_applications
@@ -378,8 +369,7 @@ async function getOpenVendorCredits(facilityId, supplierNo, transaction) {
          AND UPPER(invoice_ref) <> 'ADVANCE'
        GROUP BY credit_note_number
      ) app
-       ON CONVERT(app.credit_note_number USING utf8mb4) COLLATE utf8mb4_unicode_ci
-        = CONVERT(i.invoice_ref USING utf8mb4) COLLATE utf8mb4_unicode_ci
+       ON app.credit_note_number = i.invoice_ref
      WHERE i.facility_id = :facilityId
        AND i.type = 'purchase'
        AND i.invoice_ref LIKE 'CN-S%'
@@ -2731,13 +2721,12 @@ exports.getSupplierAdvanceHistory = async (req, res) => {
        FROM supplier_entries se
        LEFT JOIN suppliersinfo si ON si.supplier_number = se.supplier_number AND si.facilityId = se.facilityId
        LEFT JOIN users u
-         ON TRIM(CONVERT(u.id USING utf8mb4)) COLLATE utf8mb4_unicode_ci
-          = TRIM(CONVERT(se.created_by USING utf8mb4)) COLLATE utf8mb4_unicode_ci
+         ON TRIM(u.id) = TRIM(se.created_by)
        WHERE se.facilityId = :facilityId
          ${filterBySupplier ? "AND se.supplier_number = :supplierNo" : ""}
          ${
            filterByCreator
-             ? "AND TRIM(CONVERT(se.created_by USING utf8mb4)) COLLATE utf8mb4_unicode_ci IN (:creatorIds)"
+             ? "AND TRIM(se.created_by) IN (:creatorIds)"
              : ""
          }
          ${

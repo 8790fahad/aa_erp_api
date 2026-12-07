@@ -47,7 +47,7 @@ module.exports = (sequelize) => {
         allowNull: false,
         field: "facilityId",
         charset: "utf8mb4",
-        collate: "utf8mb4_general_ci",
+        collate: "utf8mb4_unicode_ci",
         references: {
           model: "business",
           key: "id",

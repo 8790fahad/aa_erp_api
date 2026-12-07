@@ -284,7 +284,7 @@ exports.getManufacturingRecords = async (req, res) => {
     const query = `
       SELECT
         pr.*,
-        CAST(
+        (
           COALESCE(
             JSON_UNQUOTE(JSON_EXTRACT(pr.data, '$.runMetrics.goodQty')),
             JSON_UNQUOTE(
@@ -301,9 +301,9 @@ exports.getManufacturingRecords = async (req, res) => {
               )
             ),
             JSON_UNQUOTE(JSON_EXTRACT(pr.data, '$.products[0].finishedGoods[0].goodQuantity'))
-          ) AS DECIMAL(18,4)
+          ) + 0
         ) AS good_qty,
-        CAST(
+        (
           COALESCE(
             JSON_UNQUOTE(JSON_EXTRACT(pr.data, '$.runMetrics.wasteQty')),
             JSON_UNQUOTE(
@@ -320,13 +320,13 @@ exports.getManufacturingRecords = async (req, res) => {
               )
             ),
             JSON_UNQUOTE(JSON_EXTRACT(pr.data, '$.products[0].finishedGoods[0].wasteQuantity'))
-          ) AS DECIMAL(18,4)
+          ) + 0
         ) AS waste_qty,
-        CAST(
+        (
           COALESCE(
             JSON_UNQUOTE(JSON_EXTRACT(pr.data, '$.runMetrics.yieldPct')),
             JSON_UNQUOTE(JSON_EXTRACT(pr.data, '$.products[0].finishedGoods[0].yieldPct'))
-          ) AS DECIMAL(10,2)
+          ) + 0
         ) AS yield_pct,
         JSON_UNQUOTE(JSON_EXTRACT(pr.data, '$.runStatus')) AS run_status,
         (

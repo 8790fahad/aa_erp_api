@@ -33,19 +33,19 @@ function getDateRangeLast30Days(asOf = new Date()) {
 
 const SALES_INVOICE_GL_SETTLEMENT_SUBQUERY = `
         SELECT
-          reference_number AS invoice_ref,
-          facility_id,
+          gl.reference_number AS invoice_ref,
+          gl.facility_id,
           CASE
             WHEN ABS(SUM(
               CASE
-                WHEN LOWER(type) IN ('receivable', 'recevable') THEN dr - cr
+                WHEN gl.type IN ('receivable', 'recevable') THEN gl.dr - gl.cr
                 ELSE 0
               END
             )) < 0.05 THEN 0
             ELSE GREATEST(
               SUM(
                 CASE
-                  WHEN LOWER(type) IN ('receivable', 'recevable') THEN dr - cr
+                  WHEN gl.type IN ('receivable', 'recevable') THEN gl.dr - gl.cr
                   ELSE 0
                 END
               ),
@@ -55,13 +55,13 @@ const SALES_INVOICE_GL_SETTLEMENT_SUBQUERY = `
           CASE
             WHEN ABS(SUM(
               CASE
-                WHEN LOWER(type) IN ('receivable', 'recevable') THEN dr - cr
+                WHEN gl.type IN ('receivable', 'recevable') THEN gl.dr - gl.cr
                 ELSE 0
               END
             )) < 0.05 THEN GREATEST(
               SUM(
                 CASE
-                  WHEN LOWER(type) IN ('receivable', 'recevable') THEN cr
+                  WHEN gl.type IN ('receivable', 'recevable') THEN gl.cr
                   ELSE 0
                 END
               ),
@@ -70,7 +70,7 @@ const SALES_INVOICE_GL_SETTLEMENT_SUBQUERY = `
             ELSE GREATEST(
               SUM(
                 CASE
-                  WHEN LOWER(type) IN ('receivable', 'recevable') THEN dr
+                  WHEN gl.type IN ('receivable', 'recevable') THEN gl.dr
                   ELSE 0
                 END
               ),
@@ -80,7 +80,7 @@ const SALES_INVOICE_GL_SETTLEMENT_SUBQUERY = `
           GREATEST(
             SUM(
               CASE
-                WHEN LOWER(type) IN ('bank', 'deposit') THEN dr - cr
+                WHEN gl.type IN ('bank', 'deposit') THEN gl.dr - gl.cr
                 ELSE 0
               END
             ),
@@ -89,18 +89,27 @@ const SALES_INVOICE_GL_SETTLEMENT_SUBQUERY = `
           CASE
             WHEN SUM(
               CASE
-                WHEN LOWER(type) IN ('receivable', 'recevable') THEN 1
+                WHEN gl.type IN ('receivable', 'recevable') THEN 1
                 ELSE 0
               END
             ) > 0
             THEN 1
             ELSE 0
           END AS has_receivable_activity
-        FROM general_ledger
-        WHERE facility_id = :facilityId
-          AND reference_number IS NOT NULL
-          AND reference_number != ''
-        GROUP BY reference_number, facility_id`;
+        FROM general_ledger gl
+        INNER JOIN invoices inv
+          ON inv.invoice_ref = gl.reference_number
+          AND inv.facility_id = gl.facility_id
+          AND inv.type = 'sales'
+        WHERE gl.facility_id = :facilityId
+          AND gl.type IN ('receivable', 'recevable', 'bank', 'deposit')
+        GROUP BY gl.reference_number, gl.facility_id
+        HAVING ABS(SUM(
+          CASE
+            WHEN gl.type IN ('receivable', 'recevable') THEN gl.dr - gl.cr
+            ELSE 0
+          END
+        )) >= 0.05`;
 
 const SALES_INVOICE_AMOUNT_DUE_SQL = `GREATEST(COALESCE(se_tot.ar_outstanding, 0), 0)`;
 
@@ -155,7 +164,7 @@ async function fetchEnrichedSalesInvoices(sequelize, facilityId, options = {}) {
 
   if (fromDate && toDate) {
     dateFilter =
-      "AND DATE(i.transaction_date) BETWEEN DATE(:fromDate) AND DATE(:toDate)";
+      "AND i.transaction_date >= :fromDate AND i.transaction_date < DATE_ADD(:toDate, INTERVAL 1 DAY)";
     replacements.fromDate = fromDate;
     replacements.toDate = toDate;
   }
@@ -260,9 +269,10 @@ async function sumPaymentsReceivedInPeriod(
         AND i.facility_id = gl.facility_id
         AND i.type = 'sales'
       WHERE gl.facility_id = :facilityId
-        AND LOWER(gl.type) IN ('bank', 'deposit')
+        AND gl.type IN ('bank', 'deposit')
         AND gl.dr > 0
-        AND DATE(gl.transaction_date) BETWEEN DATE(:fromDate) AND DATE(:toDate)
+        AND gl.transaction_date >= :fromDate
+        AND gl.transaction_date < DATE_ADD(:toDate, INTERVAL 1 DAY)
     `,
     {
       replacements: { facilityId, fromDate, toDate },

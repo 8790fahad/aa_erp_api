@@ -12,12 +12,12 @@ module.exports = (sequelize, DataTypes) => {
       description: { type: DataTypes.STRING },
       qty_in: { type: DataTypes.FLOAT, defaultValue: 0 },
       qty_out: { type: DataTypes.FLOAT, defaultValue: 0 },
-      bank_account_id: { type: DataTypes.STRING },
+      bank_account_id: { type: DataTypes.INTEGER, allowNull: true },
       cost: { type: DataTypes.FLOAT, defaultValue: 0 },
       // tax_type: { type: DataTypes.ENUM("inclusive", "exclusive") },
       facilityId: {
         type: DataTypes.STRING,
-        collate: "utf8mb4_general_ci",
+        collate: "utf8mb4_unicode_ci",
         references: {
           model: "business",
           key: "id",
@@ -42,8 +42,8 @@ module.exports = (sequelize, DataTypes) => {
       timestamps: true,
       createdAt: "created_at",
       updatedAt: false,
-      charset: "latin1", // ✅ set charset
-      collate: "latin1_swedish_ci",
+      charset: "utf8mb4",
+      collate: "utf8mb4_unicode_ci",
     }
   );
 

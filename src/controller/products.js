@@ -1214,17 +1214,17 @@ exports.getCategories = async (req, res) => {
                       ELSE TRIM(ac.description)
                     END
                   ), ' Product'))
-                  OR CAST(p.revenue_account AS CHAR) IN (
-                    SELECT CAST(c.code AS CHAR)
+                  OR p.revenue_account IN (
+                    SELECT c.code
                     FROM account_category c
                     WHERE c.facility_id = ac.facility_id
-                      AND CAST(c.parent_code AS CHAR) = CAST(ac.code AS CHAR)
+                      AND c.parent_code = ac.code
                   )
-                  OR CAST(p.cogs_head AS CHAR) IN (
-                    SELECT CAST(c2.code AS CHAR)
+                  OR p.cogs_head IN (
+                    SELECT c2.code
                     FROM account_category c2
                     WHERE c2.facility_id = ac.facility_id
-                      AND CAST(c2.parent_code AS CHAR) = CAST(ac.code AS CHAR)
+                      AND c2.parent_code = ac.code
                   )
                 )
             ) AS product_count

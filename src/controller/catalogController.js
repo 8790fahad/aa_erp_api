@@ -1,7 +1,7 @@
 const db = require("../models");
 const { Op } = require("sequelize");
 const { resolvePublicAssetUrl } = require("../utils/productImageStorage");
-const { SELLABLE_ZONES } = require("../services/sellableStock");
+const { listSellableBalancesBySku } = require("../services/sellableStock");
 const { isProductTaxable } = require("../constants/taxableStatus");
 
 const getBusinessModel = () => db.business || db.Business;
@@ -123,90 +123,8 @@ const buildCatalogStockMap = async (products, facilityId) => {
   const skus = [...skuToProductIds.keys()];
   if (!skus.length || !facilityId) return stockMap;
 
-  const zoneList = [...SELLABLE_ZONES, "ready for sales"]
-    .map((z) => `'${z}'`)
-    .join(", ");
-
   try {
-    // Prefer sales_dep (same source Make Sale uses) when available
-    let rows = [];
-    try {
-      rows = await db.sequelize.query(
-        `
-        SELECT
-          COALESCE(sd.sku, sd.product_id) AS sku,
-          sd.branchId AS branch_id,
-          COALESCE(
-            NULLIF(TRIM(b.branch_name), ''),
-            NULLIF(TRIM(sd.branch_name), ''),
-            'Store'
-          ) AS branch_name,
-          SUM(COALESCE(sd.balance, 0)) AS balance
-        FROM sales_dep sd
-        LEFT JOIN branches b
-          ON b.id = sd.branchId
-          AND b.facilityId = sd.facilityId
-        WHERE sd.facilityId = :facilityId
-          AND (sd.sku IN (:skus) OR sd.product_id IN (:skus))
-        GROUP BY
-          COALESCE(sd.sku, sd.product_id),
-          sd.branchId,
-          COALESCE(
-            NULLIF(TRIM(b.branch_name), ''),
-            NULLIF(TRIM(sd.branch_name), ''),
-            'Store'
-          )
-        HAVING SUM(COALESCE(sd.balance, 0)) > 0
-        ORDER BY balance DESC
-        `,
-        {
-          replacements: { facilityId, skus },
-          type: db.sequelize.QueryTypes.SELECT,
-        },
-      );
-    } catch (salesDepErr) {
-      console.warn(
-        "catalog sales_dep lookup failed, falling back to store_entries:",
-        salesDepErr.message,
-      );
-    }
-
-    if (!rows.length) {
-      rows = await db.sequelize.query(
-        `
-        SELECT
-          se.product_id AS sku,
-          se.branchId AS branch_id,
-          COALESCE(
-            NULLIF(TRIM(b.branch_name), ''),
-            NULLIF(TRIM(se.branch_name), ''),
-            'Store'
-          ) AS branch_name,
-          SUM(COALESCE(se.qty_in, 0) - COALESCE(se.qty_out, 0)) AS balance
-        FROM store_entries se
-        LEFT JOIN branches b
-          ON b.id = se.branchId
-          AND b.facilityId = se.facilityId
-        WHERE se.facilityId = :facilityId
-          AND se.product_id IN (:skus)
-          AND LOWER(TRIM(se.branch_name)) IN (${zoneList})
-        GROUP BY
-          se.product_id,
-          se.branchId,
-          COALESCE(
-            NULLIF(TRIM(b.branch_name), ''),
-            NULLIF(TRIM(se.branch_name), ''),
-            'Store'
-          )
-        HAVING SUM(COALESCE(se.qty_in, 0) - COALESCE(se.qty_out, 0)) > 0
-        ORDER BY balance DESC
-        `,
-        {
-          replacements: { facilityId, skus },
-          type: db.sequelize.QueryTypes.SELECT,
-        },
-      );
-    }
+    const rows = await listSellableBalancesBySku({ facilityId, skus });
 
     const branchesBySku = new Map();
     for (const row of rows) {

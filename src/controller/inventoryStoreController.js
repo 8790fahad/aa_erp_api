@@ -1,11 +1,7 @@
 const db = require("../models");
 const moment = require("moment");
 const { salesTypesSqlList } = require("../constants/storeEntryTypes");
-const { sqlAs } = require("../utils/sqlCollate");
-
-/** Normalize mixed latin1 / utf8mb4 columns before comparing. */
-const sqlEq = (a, b) =>
-  `CONVERT(${a} USING utf8mb4) COLLATE utf8mb4_general_ci = CONVERT(${b} USING utf8mb4) COLLATE utf8mb4_general_ci`;
+const { sqlAs, sqlEq } = require("../utils/sqlCollate");
 
 // Get inventory list from store entries with current stock levels
 exports.getInventoryFromStoreEntries = async (req, res) => {
@@ -356,7 +352,7 @@ exports.getInventoryItemDetails = async (req, res) => {
         WHERE ${sqlEq("se.facilityId", ":facilityId")}
           AND ${sqlEq("se.product_id", ":productId")}
           AND se.qty_out > 0
-          AND LOWER(TRIM(IFNULL(se.branch_name, ''))) IN ('for sales', 'for sale')
+          AND se.branch_name_norm IN ('for sales', 'for sale')
           AND (
             LOWER(TRIM(IFNULL(se.destination, ''))) = 'sold'
             OR LOWER(IFNULL(se.type, '')) IN (${salesTypesSqlList()})
@@ -432,7 +428,7 @@ exports.getStockAlerts = async (req, res) => {
     const goodsTypes =
       "AND p.item_type IN ('Resalable', 'Finished Good', 'By-Product') AND p.status = 'Active'";
     const salesZone =
-      "LOWER(TRIM(IFNULL(se.branch_name, ''))) IN ('for sales', 'for sale')";
+      "se.branch_name_norm IN ('for sales', 'for sale')";
     // Same warehouse rule as the goods list: this branch, plus by-product
     // stock that was received without a branch.
     const branchMatch = hasBranch
@@ -945,7 +941,7 @@ exports.getInventoryListAll = async (req, res) => {
       WHERE ${sqlEq("se.facilityId", ":facilityId")}
         AND ${sqlEq("p.facility_id", ":facilityId")}
         AND p.item_type = 'Raw Material'
-        AND LOWER(TRIM(se.branch_name)) = 'raw material'
+        AND se.branch_name_norm = 'raw material'
       GROUP BY
         se.facilityId,
         se.product_id,
@@ -1105,7 +1101,7 @@ exports.getInventoryForGoodsTransfer = async (req, res) => {
     if (Number.isInteger(parsedBranchId) && parsedBranchId > 0) {
       replacements.branchId = parsedBranchId;
       branchCondition = `
-        AND LOWER(TRIM(se.branch_name)) IN (${zoneList})
+        AND se.branch_name_norm IN (${zoneList})
         AND (
           se.branchId = :branchId
           OR (
@@ -1115,10 +1111,10 @@ exports.getInventoryForGoodsTransfer = async (req, res) => {
         )`;
     } else if (branch_name && branch_name !== "all" && branch_name !== "") {
       branchCondition =
-        " AND LOWER(TRIM(se.branch_name)) = LOWER(TRIM(:branch_name))";
+        " AND se.branch_name_norm = LOWER(TRIM(:branch_name))";
       replacements.branch_name = branch_name;
     } else {
-      branchCondition = ` AND LOWER(TRIM(se.branch_name)) IN (${zoneList})`;
+      branchCondition = ` AND se.branch_name_norm IN (${zoneList})`;
     }
 
     const cacheKey = `${facilityId}|${replacements.branchId}|${replacements.branch_name || ""}`;
@@ -1197,7 +1193,7 @@ exports.getInventoryForGoodsTransfer = async (req, res) => {
                AND ${sqlAs("sw.sale_code")} = se.reference_number
              WHERE se.facilityId = :facilityId
                AND se.qty_out > 0
-               AND LOWER(TRIM(IFNULL(se.branch_name, ''))) IN (${zoneList})
+               AND se.branch_name_norm IN (${zoneList})
                AND (
                  LOWER(TRIM(IFNULL(se.destination, ''))) = 'sold'
                  OR LOWER(IFNULL(se.type, '')) IN (${salesTypesSqlList()})

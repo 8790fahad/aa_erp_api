@@ -54,8 +54,8 @@ class JournalEntryService {
           `SELECT fullname, username, id
            FROM sign_up
            WHERE username = :raw
-              OR CAST(id AS CHAR) = :raw
-              OR (:suffix IS NOT NULL AND CAST(id AS CHAR) = :suffix)
+              OR id = :raw
+              OR (:suffix IS NOT NULL AND id = :suffix)
            LIMIT 1`,
           {
             replacements: { raw, suffix },

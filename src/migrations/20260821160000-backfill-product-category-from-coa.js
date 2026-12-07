@@ -36,10 +36,10 @@ module.exports = {
       UPDATE products p
       INNER JOIN account_category child
         ON child.facility_id = p.facility_id
-       AND CAST(child.code AS CHAR) = CAST(p.revenue_account AS CHAR)
+       AND child.code = p.revenue_account
       INNER JOIN account_category parent
         ON parent.facility_id = child.facility_id
-       AND CAST(parent.code AS CHAR) = CAST(child.parent_code AS CHAR)
+       AND parent.code = child.parent_code
       SET p.category = ${brandFromParent},
           p.updated_at = NOW()
       WHERE (p.category IS NULL OR TRIM(p.category) = '')
@@ -54,10 +54,10 @@ module.exports = {
       UPDATE products p
       INNER JOIN account_category child
         ON child.facility_id = p.facility_id
-       AND CAST(child.code AS CHAR) = CAST(p.cogs_head AS CHAR)
+       AND child.code = p.cogs_head
       INNER JOIN account_category parent
         ON parent.facility_id = child.facility_id
-       AND CAST(parent.code AS CHAR) = CAST(child.parent_code AS CHAR)
+       AND parent.code = child.parent_code
       SET p.category = ${brandFromParent},
           p.updated_at = NOW()
       WHERE (p.category IS NULL OR TRIM(p.category) = '')
@@ -76,7 +76,7 @@ module.exports = {
        AND LOWER(IFNULL(child.category, '')) = 'revenue'
       INNER JOIN account_category parent
         ON parent.facility_id = child.facility_id
-       AND CAST(parent.code AS CHAR) = CAST(child.parent_code AS CHAR)
+       AND parent.code = child.parent_code
       SET p.category = ${brandFromParent},
           p.updated_at = NOW()
       WHERE (p.category IS NULL OR TRIM(p.category) = '')

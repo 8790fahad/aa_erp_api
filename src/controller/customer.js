@@ -61,7 +61,7 @@ async function userHasCustomerPrivilege(facilityId, userId, privilege) {
       `SELECT functionalities, role
        FROM membership
        WHERE business_id = :facilityId
-         AND CAST(user_id AS CHAR) = CAST(:userId AS CHAR)
+         AND user_id = :userId
        LIMIT 1`,
       {
         replacements: { facilityId, userId: uid },
@@ -3508,6 +3508,337 @@ exports.reverseCustomerDeposit = async (req, res) => {
 };
 
 /**
+ * Edit a reverse deposit (RD-). Applied (AA-) rows stay as they are.
+ * Rewrites the reverse legs (Dr deposit, Cr cash/bank) on the same RD- number.
+ * POST /api/v1/update-reverse-customer-deposit
+ */
+exports.updateReverseCustomerDeposit = async (req, res) => {
+  const {
+    facilityId,
+    userId,
+    receipt_no,
+    customer_no,
+    amount,
+    mode_of_payment,
+    transaction_date,
+    narration,
+    accountHead,
+    bankAccount,
+    branchId = null,
+  } = req.body;
+
+  const receiptNo = String(receipt_no || "").trim();
+  if (!/^RD[-_]/i.test(receiptNo)) {
+    return res.status(400).json({
+      success: false,
+      error: "Only a reverse deposit (RD-) can be edited.",
+    });
+  }
+  if (!facilityId) {
+    return res.status(400).json({ success: false, error: "facilityId is required" });
+  }
+  if (!userId) {
+    return res.status(400).json({ success: false, error: "userId is required" });
+  }
+  if (!customer_no) {
+    return res.status(400).json({ success: false, error: "customer_no is required" });
+  }
+
+  const mode = String(mode_of_payment || "").toLowerCase().trim();
+  if (mode !== "cash" && mode !== "transfer") {
+    return res.status(400).json({
+      success: false,
+      error: "mode_of_payment must be cash or transfer",
+    });
+  }
+
+  let normalizedTxDate;
+  try {
+    normalizedTxDate = validatePostingDate(transaction_date || new Date(), {
+      field: "transaction_date",
+    });
+  } catch (dateErr) {
+    return res.status(400).json({ success: false, error: dateErr.message });
+  }
+
+  try {
+    const entries = await CustomerEntry.findAll({
+      where: { facilityId, receiptNo, type: "deposit" },
+    });
+    if (!entries.length) {
+      return res.status(404).json({ success: false, error: "Reverse deposit not found" });
+    }
+    if (
+      entries.some((entry) =>
+        /^INV[-_]/i.test(String(entry.link_id || "").trim()),
+      )
+    ) {
+      return res.status(400).json({
+        success: false,
+        error: "This payment was applied to an invoice and can't be edited.",
+      });
+    }
+
+    const ledgerRows = await GeneralLedger.findAll({
+      where: { facility_id: facilityId, reference_number: receiptNo },
+    });
+    if (
+      ledgerRows.some(
+        (row) => String(row.type || "").toLowerCase() === "receivable",
+      )
+    ) {
+      return res.status(400).json({
+        success: false,
+        error: "This payment settled invoices and can't be edited.",
+      });
+    }
+
+    const oldAmount = entries.reduce(
+      (sum, entry) => sum + (parseFloat(entry.cost) || 0),
+      0,
+    );
+    const oldCustomerNo = String(entries[0].customerNo || "").trim();
+    const sameCustomer = oldCustomerNo === String(customer_no).trim();
+    const reverseAmount = parseAmount(amount);
+
+    if (reverseAmount == null || reverseAmount <= 0) {
+      return res.status(400).json({
+        success: false,
+        error: "Enter an amount to reverse",
+      });
+    }
+
+    const customer = await Customer.findOne({
+      where: { customerNo: customer_no, facilityId },
+    });
+    if (!customer) {
+      return res.status(404).json({ success: false, error: "Customer not found" });
+    }
+    const customerName = customer.fullname || customer_no;
+
+    const balRows = await db.sequelize.query(
+      `SELECT COALESCE(SUM(cr) - SUM(dr), 0) AS available_deposit
+       FROM general_ledger
+       WHERE type IN ('deposit')
+         AND facility_id = :facilityId
+         AND (
+           transaction_ref = :customerNo
+           OR transaction_ref LIKE CONCAT(:customerNo, '-%')
+         )`,
+      {
+        replacements: { facilityId, customerNo: customer_no },
+        type: db.sequelize.QueryTypes.SELECT,
+      },
+    );
+    const availableDeposit = Math.max(
+      0,
+      parseFloat(balRows[0]?.available_deposit) || 0,
+    );
+    // Same customer: this RD- is already a deposit DR, so add it back to the cap.
+    const maxReverse = sameCustomer
+      ? availableDeposit + oldAmount
+      : availableDeposit;
+    if (reverseAmount > maxReverse + 0.01) {
+      return res.status(400).json({
+        success: false,
+        error: `Amount cannot exceed the available deposit of ₦${maxReverse.toLocaleString()}.`,
+        available_deposit: maxReverse,
+      });
+    }
+
+    const depositCode = customer.receivable_accural_code;
+    if (!depositCode) {
+      return res.status(400).json({
+        success: false,
+        error:
+          "This customer has no deposit account. Set the deposit account on the customer record first.",
+      });
+    }
+    const depositAccount = await db.AccountCategory.findOne({
+      where: { code: depositCode, facility_id: facilityId },
+    });
+    if (!depositAccount) {
+      return res.status(404).json({
+        success: false,
+        error: `Deposit account not found: ${depositCode}`,
+      });
+    }
+
+    let codeData = null;
+    let bankAccountId = null;
+    if (mode === "cash") {
+      const head = accountHead?.head || accountHead?.code;
+      if (!head) {
+        return res.status(400).json({
+          success: false,
+          error: "Select a cash account",
+        });
+      }
+      codeData = { head };
+    } else {
+      if (!bankAccount?.id) {
+        return res.status(400).json({
+          success: false,
+          error: "Select a bank account",
+        });
+      }
+      const getBankAccount = await db.bank_account.findOne({
+        where: { id: bankAccount.id, facilityId, status: "active" },
+      });
+      if (!getBankAccount) {
+        return res.status(404).json({
+          success: false,
+          error: "Bank account not found or inactive",
+        });
+      }
+      codeData = { head: getBankAccount.head };
+      bankAccountId = getBankAccount.id;
+    }
+
+    const cashBankAccount = await db.AccountCategory.findOne({
+      where: { code: codeData.head, facility_id: facilityId },
+    });
+    if (!cashBankAccount) {
+      return res.status(404).json({
+        success: false,
+        error: `Cash/Bank account not found: ${codeData.head}`,
+      });
+    }
+
+    const reverseBranchId = (() => {
+      if (branchId == null || branchId === "" || branchId === "all") {
+        const existing = entries[0].branch_id;
+        if (existing == null || existing === "") return null;
+        const n = parseInt(existing, 10);
+        return Number.isFinite(n) && n > 0 ? n : null;
+      }
+      const n = parseInt(branchId, 10);
+      return Number.isFinite(n) && n > 0 ? n : null;
+    })();
+
+    const note =
+      String(narration || "").trim() ||
+      `Reverse deposit — ${customerName}`;
+    const transactionDate = new Date(`${normalizedTxDate}T12:00:00`);
+    const payee = String(customerName).slice(0, 50);
+    const createdBy = entries[0].created_by || userId;
+
+    await db.sequelize.transaction(async (t) => {
+      await CustomerEntry.destroy({
+        where: { facilityId, receiptNo, type: "deposit" },
+        transaction: t,
+      });
+      await GeneralLedger.destroy({
+        where: { facility_id: facilityId, reference_number: receiptNo },
+        transaction: t,
+      });
+
+      await GeneralLedger.create(
+        {
+          transaction_date: transactionDate,
+          account_code: depositAccount.code,
+          account_subhead:
+            depositAccount.subhead || depositAccount.parent_code || 0,
+          dr: reverseAmount,
+          cr: 0,
+          account_description: depositAccount.description,
+          transaction_description: note,
+          reference_number: receiptNo,
+          purpose_of_payment: "Reverse deposit",
+          payee,
+          mode_of_payment: mode,
+          bank_account_id: bankAccountId,
+          created_by: createdBy,
+          facility_id: facilityId,
+          branch_id: reverseBranchId,
+          status: "posted",
+          type: "deposit",
+          transaction_ref: customer_no,
+        },
+        { transaction: t },
+      );
+
+      await GeneralLedger.create(
+        {
+          transaction_date: transactionDate,
+          account_code: cashBankAccount.code,
+          account_subhead: cashBankAccount.parent_code || 0,
+          dr: 0,
+          cr: reverseAmount,
+          account_description:
+            accountHead?.description || cashBankAccount.description,
+          transaction_description: note,
+          reference_number: receiptNo,
+          purpose_of_payment: "Reverse deposit",
+          payee,
+          mode_of_payment: mode,
+          bank_account_id: bankAccountId,
+          created_by: createdBy,
+          facility_id: facilityId,
+          branch_id: reverseBranchId,
+          status: "posted",
+          type: "bank",
+          transaction_ref: "",
+        },
+        { transaction: t },
+      );
+
+      await CustomerEntry.create(
+        {
+          customerNo: customer_no,
+          description: note.slice(0, 255),
+          qty_in: 0,
+          qty_out: 0,
+          cost: reverseAmount,
+          amount_paid: reverseAmount,
+          facilityId,
+          branch_id: reverseBranchId,
+          link_id: "",
+          mode_of_payment: mode,
+          type: "deposit",
+          receiptNo,
+          bank_account_id: bankAccountId || codeData.head || "",
+          created_by: createdBy,
+          created_at: transactionDate,
+        },
+        { transaction: t },
+      );
+
+      await db.sequelize.query(
+        `UPDATE customer_entries
+         SET created_at = :createdAt
+         WHERE facilityId = :facilityId AND receiptNo = :receiptNo`,
+        {
+          replacements: {
+            createdAt: transactionDate,
+            facilityId,
+            receiptNo,
+          },
+          transaction: t,
+        },
+      );
+    });
+
+    return res.json({
+      success: true,
+      message: `${receiptNo} updated`,
+      data: {
+        reference_number: receiptNo,
+        amount: reverseAmount,
+        customer_no,
+        available_deposit: Number((maxReverse - reverseAmount).toFixed(2)),
+      },
+    });
+  } catch (error) {
+    console.error("Error updating reverse customer deposit:", error);
+    return res.status(500).json({
+      success: false,
+      error: error.message || "Failed to update reverse deposit",
+    });
+  }
+};
+
+/**
  * Edit a received customer deposit (AD-). Applied and reversed rows are left alone.
  * POST /api/v1/update-received-payment
  */
@@ -3989,7 +4320,14 @@ const SALES_INVOICE_GL_SETTLEMENT_SUBQUERY = `
         WHERE facility_id = :facilityId
           AND reference_number IS NOT NULL
           AND reference_number != ''
-        GROUP BY reference_number, facility_id`;
+          AND type IN ('receivable', 'recevable', 'bank', 'deposit')
+        GROUP BY reference_number, facility_id
+        HAVING ABS(SUM(
+          CASE
+            WHEN LOWER(type) IN ('receivable', 'recevable') THEN dr - cr
+            ELSE 0
+          END
+        )) >= 0.05`;
 
 /** Shared amount_due expression — alias se_tot, i must exist in outer query. */
 const SALES_INVOICE_AMOUNT_DUE_SQL = `GREATEST(COALESCE(se_tot.ar_outstanding, 0), 0)`;
@@ -4925,9 +5263,9 @@ async function resolveDepositAccountInfo({
       try {
         const rows = await db.sequelize.query(
           `SELECT id, account_name, account_number, bank_code,
-                  account_code AS head, facility_id
-           FROM bank_list_data
-           WHERE CAST(id AS CHAR) = :paidThrough
+                  head, facility_id
+           FROM bank_accounts
+           WHERE id = :paidThrough
              AND facility_id = :facilityId
            LIMIT 1`,
           {
@@ -4937,7 +5275,7 @@ async function resolveDepositAccountInfo({
         );
         if (rows?.[0]) bank = rows[0];
       } catch (err) {
-        console.warn("resolveDepositAccountInfo bank_list_data:", err.message);
+        console.warn("resolveDepositAccountInfo bank_accounts:", err.message);
       }
     }
     if (bank) {
@@ -5421,6 +5759,7 @@ exports.getOutstandingInvoices = async (req, res) => {
       WHERE i.type = 'sales'
         AND i.facility_id = :facilityId
         ${customerFilter}
+        AND GREATEST(COALESCE(se_tot.ar_outstanding, 0), 0) > 0.009
       ORDER BY ${orderClause};
     `;
 

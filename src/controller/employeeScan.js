@@ -35,7 +35,6 @@ exports.scanEmployee = async (req, res) => {
       AND (
         employeeId = :scanValue
         OR id = :scanValue
-        OR CAST(id AS CHAR) = :scanValue
       )
       LIMIT 1`,
       {

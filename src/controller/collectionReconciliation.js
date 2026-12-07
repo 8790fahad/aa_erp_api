@@ -87,7 +87,7 @@ async function loadCashierRoleUsers(facilityId) {
          u.username,
          u.status
        FROM membership m
-       LEFT JOIN users u ON CAST(u.id AS CHAR) = CAST(m.user_id AS CHAR)
+       LEFT JOIN users u ON u.id = m.user_id
        WHERE m.business_id = :facilityId
          AND LOWER(COALESCE(m.role, '')) LIKE '%cashier%'
          AND (
@@ -1190,11 +1190,11 @@ exports.getCashierLines = async (req, res) => {
            ON c.customerNo = sw.customer_no
           AND c.facilityId = sw.facility_id
          WHERE sw.facility_id = :facilityId
-           AND CAST(COALESCE(
+           AND COALESCE(
              NULLIF(sw.assigned_cashier_id, ''),
              NULLIF(sw.created_by, ''),
              sw.updated_by
-           ) AS CHAR) = CAST(:cashierUserId AS CHAR)
+           ) = :cashierUserId
            AND LOWER(IFNULL(sw.payment_type, '')) IN ('credit', 'credit_split')
            AND LOWER(IFNULL(sw.status, '')) IN (
              'awaiting_credit_approval',

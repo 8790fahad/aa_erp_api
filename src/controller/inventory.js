@@ -3099,7 +3099,7 @@ exports.inventoryWriteOff = async (req, res) => {
     const stockReplacements = { product_id, facilityId };
     if (hasBranchId) {
       stockSql += ` AND branchId = :branchId
-         AND LOWER(TRIM(branch_name)) IN ('for sales', 'for sale')`;
+         AND branch_name_norm IN ('for sales', 'for sale')`;
       stockReplacements.branchId = parsedBranchId;
     } else if (branch_name) {
       stockSql += ` AND branch_name = :branch_name`;

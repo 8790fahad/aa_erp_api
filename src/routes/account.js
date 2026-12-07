@@ -507,6 +507,10 @@ module.exports = (app) => {
     "/account/update-dashboard-widgets/:businessId",
     account.updateDashboardWidgets,
   );
+  app.post(
+    "/account/update-aging-periods/:businessId",
+    account.updateAgingPeriods,
+  );
 
   app.get("/account/get-account-head/:head/:facilityId", account.getAccByHead);
   app.get("/account/get-expense-bill", account.getExpenseBill);

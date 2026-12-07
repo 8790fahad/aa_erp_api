@@ -61,7 +61,7 @@ async function loadTillExpenses({
     const where = ["facility_id = :facilityId", "transaction_date BETWEEN :fromDate AND :toDate"];
     const replacements = { facilityId, fromDate, toDate };
     if (cashierUserId) {
-      where.push("CAST(user_id AS CHAR) = CAST(:cashierUserId AS CHAR)");
+      where.push("user_id = :cashierUserId");
       replacements.cashierUserId = String(cashierUserId);
     }
     const rows = await db.sequelize.query(
@@ -126,7 +126,7 @@ async function loadTillPayBills({
     const replacements = { facilityId, fromDate, toDate };
     if (cashierUserId) {
       where.push(
-        "CAST(created_by AS CHAR) = CAST(:cashierUserId AS CHAR)",
+        "created_by = :cashierUserId",
       );
       replacements.cashierUserId = String(cashierUserId);
     }
@@ -301,7 +301,7 @@ async function loadTillCashTransfersOut({
       toDate,
     };
     if (cashierUserId) {
-      where.push("CAST(created_by AS CHAR) = CAST(:cashierUserId AS CHAR)");
+      where.push("created_by = :cashierUserId");
       replacements.cashierUserId = String(cashierUserId);
     }
 

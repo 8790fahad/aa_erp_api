@@ -1,12 +1,8 @@
-/** Mixed dump collations (utf8mb4_unicode_ci vs utf8mb4_general_ci) break '='. */
-const sqlEq = (a, b) =>
-  `CONVERT(${a} USING utf8mb4) COLLATE utf8mb4_general_ci = CONVERT(${b} USING utf8mb4) COLLATE utf8mb4_general_ci`;
+/** Direct comparisons — tables share utf8mb4_unicode_ci. */
+const sqlEq = (a, b) => `${a} = ${b}`;
 
-const sqlCol = (expr) =>
-  `CONVERT(${expr} USING utf8mb4) COLLATE utf8mb4_general_ci`;
+const sqlCol = (expr) => expr;
 
-/** Cast the small/non-indexed side so the other column can still use an index. */
-const sqlAs = (expr) =>
-  `CONVERT(${expr} USING utf8mb4) COLLATE utf8mb4_general_ci`;
+const sqlAs = (expr) => expr;
 
 module.exports = { sqlEq, sqlCol, sqlAs };

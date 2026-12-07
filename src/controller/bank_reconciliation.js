@@ -1099,18 +1099,32 @@ exports.getBankAccounts = async (req, res) => {
       includeInactive === "true" ||
       includeInactive === "yes";
     const statusClause = showInactive
-      ? "bld.facility_id = :facilityId"
-      : "bld.facility_id = :facilityId AND bld.status = 'active'";
+      ? "ba.facility_id = :facilityId"
+      : "ba.facility_id = :facilityId AND ba.status = 'active'";
 
     const bankAccounts = await db.sequelize.query(
       `SELECT
-        bld.*,
+        ba.id,
+        ba.account_name,
+        ba.account_number,
+        ba.bank_code,
+        ba.account_bank_type,
+        ba.head AS account_code,
+        ba.facility_id,
+        ba.currency,
+        ba.status,
+        COALESCE(bal.balance, 0) AS balance,
         lr.last_reconciled,
         COALESCE(ob.opening_balance, obc.opening_balance, 0) AS opening_balance,
         COALESCE(ob.opening_balance_date, obc.opening_balance_date) AS opening_balance_date,
         COALESCE(NULLIF(ba.channel, ''), 'bank') AS channel
-      FROM bank_list_data bld
-      LEFT JOIN bank_accounts ba ON ba.id = bld.id
+      FROM bank_accounts ba
+      LEFT JOIN (
+        SELECT gl.account_code, SUM(gl.dr) - SUM(gl.cr) AS balance
+        FROM general_ledger gl
+        WHERE gl.facility_id = :facilityId
+        GROUP BY gl.account_code
+      ) bal ON bal.account_code = ba.head
       LEFT JOIN (
         SELECT
           bs.bank_account_id,
@@ -1119,7 +1133,7 @@ exports.getBankAccounts = async (req, res) => {
         JOIN bank_statements bs ON bst.bank_statement_id = bs.id
         WHERE bst.reconciled = 'matched'
         GROUP BY bs.bank_account_id
-      ) lr ON bld.id = lr.bank_account_id
+      ) lr ON ba.id = lr.bank_account_id
       LEFT JOIN (
         SELECT
           gl.bank_account_id,
@@ -1130,7 +1144,7 @@ exports.getBankAccounts = async (req, res) => {
           AND gl.facility_id = :facilityId
           AND gl.bank_account_id IS NOT NULL
         GROUP BY gl.bank_account_id
-      ) ob ON ob.bank_account_id = bld.id
+      ) ob ON ob.bank_account_id = ba.id
       LEFT JOIN (
         SELECT
           gl.account_code,
@@ -1142,7 +1156,7 @@ exports.getBankAccounts = async (req, res) => {
         GROUP BY gl.account_code
       ) obc ON obc.account_code = ba.head
       WHERE ${statusClause}
-      ORDER BY bld.account_name ASC`,
+      ORDER BY ba.account_name ASC`,
       {
         replacements: {
           facilityId,
@@ -1460,7 +1474,7 @@ exports.deleteBankAccount = async (req, res) => {
     const [glRows] = await db.sequelize.query(
       `SELECT COUNT(*) AS c FROM general_ledger
        WHERE facility_id = :facilityId
-         AND CAST(bank_account_id AS CHAR) = :id`,
+         AND bank_account_id = :id`,
       {
         replacements: {
           facilityId,
@@ -1475,7 +1489,7 @@ exports.deleteBankAccount = async (req, res) => {
       const [stmtRows] = await db.sequelize.query(
         `SELECT COUNT(*) AS c FROM bank_statements
          WHERE facility_id = :facilityId
-           AND CAST(bank_account_id AS CHAR) = :id`,
+           AND bank_account_id = :id`,
         { replacements: { facilityId, id: idStr } },
       );
       stmtCount = Number(stmtRows?.[0]?.c || 0);

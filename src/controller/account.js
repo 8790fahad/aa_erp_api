@@ -44,14 +44,6 @@ const {
 } = require("../utils/ledgerBalance");
 const { notifyMemoWorkflow, notifyWorkflowPosting, WORKFLOW_NEXT } = require("../services/workflowMail");
 const {
-  fetchEnrichedSalesInvoices,
-  aggregateReceivableMetrics,
-  sumPaymentsReceivedInPeriod,
-  getDateRangeLast30Days,
-  getLocalDateStr,
-  startOfLocalDay,
-} = require("../services/salesInvoiceSettlement");
-const {
   buildFinancialDashboardOverview,
 } = require("../services/financialDashboard");
 const {
@@ -6629,9 +6621,9 @@ exports.insertMemo = async (req, res) => {
 
       // Keep sequence ahead of any memo_ids created outside the generator
       const [[{ maxn }]] = await db.sequelize.query(
-        `SELECT COALESCE(MAX(CAST(SUBSTRING_INDEX(memo_id, '/', -1) AS UNSIGNED)), 0) AS maxn
+        `SELECT COALESCE(MAX(SUBSTRING_INDEX(memo_id, '/', -1) + 0), 0) AS maxn
          FROM memo
-         WHERE facilityId COLLATE utf8mb4_unicode_ci = :facilityId
+         WHERE facilityId = :facilityId
            AND memo_id LIKE 'MEMO/%'`,
         { replacements: { facilityId } },
       );
@@ -6703,8 +6695,8 @@ exports.insertMemo = async (req, res) => {
             `UPDATE purchase_requisition
              SET memo_id = :memo_id,
                  amount = IFNULL(amount, 0) + IFNULL(:amount, 0)
-             WHERE pr_no COLLATE utf8mb4_unicode_ci = :pr_no
-               AND facilityId COLLATE utf8mb4_unicode_ci = :facilityId`,
+             WHERE pr_no = :pr_no
+               AND facilityId = :facilityId`,
             {
               replacements: {
                 memo_id: newCode,
@@ -7174,10 +7166,9 @@ exports.memoItemList = async (req, res) => {
 
       const [results] = await db.sequelize.query(
         `SELECT * FROM item_list
-         WHERE memo_id COLLATE utf8mb4_general_ci = CONVERT(:memo_id USING utf8mb4) COLLATE utf8mb4_general_ci
-         ${
+         WHERE memo_id = :memo_id         ${
            facilityId
-             ? "AND facilityId COLLATE utf8mb4_general_ci = CONVERT(:facilityId USING utf8mb4) COLLATE utf8mb4_general_ci"
+             ? "AND facilityId = :facilityId"
              : ""
          }`,
         {
@@ -7187,7 +7178,7 @@ exports.memoItemList = async (req, res) => {
 
       const [attachments] = await db.sequelize.query(
         `SELECT * FROM memo_documents
-         WHERE memo_id COLLATE utf8mb4_general_ci = CONVERT(:memo_id USING utf8mb4) COLLATE utf8mb4_general_ci`,
+         WHERE memo_id = :memo_id`,
         { replacements: { memo_id } },
       );
 
@@ -7255,7 +7246,7 @@ exports.memoItemList = async (req, res) => {
 
     const [attachments] = await db.sequelize.query(
       `SELECT * FROM memo_documents
-       WHERE memo_id COLLATE utf8mb4_general_ci = CONVERT(:memo_id USING utf8mb4) COLLATE utf8mb4_general_ci`,
+       WHERE memo_id = :memo_id`,
       { replacements: { memo_id } },
     );
 
@@ -7850,7 +7841,7 @@ async function fetchMemoList({
       sql = `
         SELECT *
         FROM memo
-        WHERE facilityId COLLATE utf8mb4_unicode_ci = :facilityId
+        WHERE facilityId = :facilityId
           AND status IN ('approved', 'Pv Generated')
         ORDER BY date DESC`;
       break;
@@ -7858,7 +7849,7 @@ async function fetchMemoList({
       sql = `
         SELECT *
         FROM memo
-        WHERE facilityId COLLATE utf8mb4_unicode_ci = :facilityId
+        WHERE facilityId = :facilityId
           AND status = 'reviewed'
         ORDER BY date DESC`;
       break;
@@ -7866,7 +7857,7 @@ async function fetchMemoList({
       sql = `
         SELECT *
         FROM memo
-        WHERE facilityId COLLATE utf8mb4_unicode_ci = :facilityId
+        WHERE facilityId = :facilityId
           AND status = 'closed'
         ORDER BY date DESC`;
       break;
@@ -7874,18 +7865,18 @@ async function fetchMemoList({
       sql = `
         SELECT *
         FROM memo
-        WHERE facilityId COLLATE utf8mb4_unicode_ci = :facilityId
+        WHERE facilityId = :facilityId
           AND (:status = 'all' OR status = :status)
-          AND memo_id COLLATE utf8mb4_unicode_ci = :memo_id
+          AND memo_id = :memo_id
         ORDER BY date DESC`;
       break;
     case "others":
       sql = `
         SELECT *
         FROM memo
-        WHERE facilityId COLLATE utf8mb4_unicode_ci = :facilityId
+        WHERE facilityId = :facilityId
           AND status IN ('pending', 'Rejected')
-          AND user_id COLLATE utf8mb4_unicode_ci = :userId
+          AND user_id = :userId
         ORDER BY date DESC`;
       break;
     case "initial":
@@ -7895,13 +7886,12 @@ async function fetchMemoList({
                  SELECT l.remark
                  FROM logs l
                  WHERE l.status = 'returned'
-                   AND l.id_link COLLATE utf8mb4_unicode_ci = m.memo_id COLLATE utf8mb4_unicode_ci
-                 LIMIT 1
+                   AND l.id_link = m.memo_id                 LIMIT 1
                ) AS last_return_remark
         FROM memo m
-        WHERE m.facilityId COLLATE utf8mb4_unicode_ci = :facilityId
+        WHERE m.facilityId = :facilityId
           AND m.status IN ('pending', 'returned')
-          AND m.user_id COLLATE utf8mb4_unicode_ci = :userId
+          AND m.user_id = :userId
         ORDER BY m.date DESC`;
       break;
     case "review":
@@ -7911,11 +7901,10 @@ async function fetchMemoList({
                  SELECT l.remark
                  FROM logs l
                  WHERE l.status = 'rejected'
-                   AND l.id_link COLLATE utf8mb4_unicode_ci = m.memo_id COLLATE utf8mb4_unicode_ci
-                 LIMIT 1
+                   AND l.id_link = m.memo_id                 LIMIT 1
                ) AS last_return_remark
         FROM memo m
-        WHERE m.facilityId COLLATE utf8mb4_unicode_ci = :facilityId
+        WHERE m.facilityId = :facilityId
           AND (IFNULL(m.total, 0) - IFNULL(m.amount, 0)) > 0
           AND m.status IN ('pending', 'rejected', 'Part Payment')
         ORDER BY m.date DESC`;
@@ -7925,7 +7914,7 @@ async function fetchMemoList({
       sql = `
         SELECT *
         FROM memo
-        WHERE facilityId COLLATE utf8mb4_unicode_ci = :facilityId
+        WHERE facilityId = :facilityId
           AND (:status = 'all' OR status = :status)
         ORDER BY date DESC`;
       break;
@@ -7985,7 +7974,7 @@ exports.getVoucherMemos = async (req, res) => {
     let sql = `
       SELECT *
       FROM memo
-      WHERE facilityId COLLATE utf8mb4_unicode_ci = :facilityId
+      WHERE facilityId = :facilityId
         AND status IN ('approved', 'Pv Generated')`;
     if (dateFrom && dateTo) {
       sql += ` AND date BETWEEN :dateFrom AND :dateTo`;
@@ -8999,83 +8988,21 @@ exports.getReadyForSalesByBranch = async (req, res) => {
       omitStoppedUnlessIncluded,
     } = require("../services/salesLimits");
 
-    // Get business setting for allow_sales_without_stock
     const business = await db.business.findOne({
       where: { id: facilityId },
       attributes: ["allow_sales_without_stock"],
     });
 
     const allowSalesWithoutStock = business?.allow_sales_without_stock || false;
-
-    const balanceClause = allowSalesWithoutStock
-      ? ""
-      : "WHERE sd.`balance` > 0";
-
-    // Pickers can opt in via ?includeStopped=1 so stopped products stay
-    // visible (selection is blocked client/server side).
     const includeStopped = ["1", "true", "yes"].includes(
       String(req.query.includeStopped || "").toLowerCase(),
     );
-    const salesStoppedCondition = includeStopped
-      ? ""
-      : "AND (p.`sales_stopped` IS NULL OR p.`sales_stopped` = 0)";
 
-    // Default: all branches, one row per (product, branch). Optional
-    // branchId query param still supported for callers that need it.
-    let query = `
-      SELECT
-        sd.\`sku\`,
-        sd.\`item_name\`,
-        sd.\`uom_category\`,
-        sd.\`uom\`,
-        sd.\`product_id\`,
-        sd.\`facilityId\`,
-        sd.\`branchId\`,
-        sd.\`selling_price\`,
-        sd.\`expiry_date\`,
-        sd.\`multiplier_type\`,
-        sd.\`multiplier_id\`,
-        sd.\`balance\`,
-        sd.\`unit_of_measure\`,
-        sd.\`branch_name\`,
-        sd.\`taxable\`,
-        p.\`daily_sales_limit\`,
-        p.\`weekly_sales_limit\`,
-        p.\`monthly_sales_limit\`,
-        p.\`sales_stopped\`,
-        b.\`branch_name\` AS \`location_name\`,
-        CONCAT(
-          sd.\`product_id\`, '-',
-          COALESCE(sd.\`expiry_date\`, 'NULL'), '-',
-          COALESCE(sd.\`multiplier_id\`, 'NULL'), '-',
-          sd.\`selling_price\`, '-',
-          COALESCE(sd.\`branchId\`, '0')
-        ) AS \`id\`
-      FROM \`sales_dep\` sd
-      LEFT JOIN \`products\` p
-        ON p.\`sku\` = sd.\`product_id\`
-        AND p.\`facility_id\` = sd.\`facilityId\`
-      LEFT JOIN \`branches\` b
-        ON b.\`id\` = sd.\`branchId\`
-        AND (b.\`facilityId\` = sd.\`facilityId\` OR b.\`facilityId\` IS NULL)
-      ${balanceClause ? balanceClause + " AND" : "WHERE"} sd.\`facilityId\` = :facilityId
-        AND sd.\`branchId\` IS NOT NULL
-        AND sd.\`branchId\` > 0
-        ${salesStoppedCondition}
-    `;
-
-    const replacements = { facilityId };
-
-    if (branchId && branchId !== "all") {
-      query += ` AND sd.\`branchId\` = :branchId`;
-      replacements.branchId = branchId;
-    }
-
-    query += ` ORDER BY COALESCE(b.\`branch_name\`, ''), sd.\`item_name\`, sd.\`branchId\`, sd.\`expiry_date\``;
-
-    const results = await db.sequelize.query(query, {
-      replacements,
-      type: db.Sequelize.QueryTypes.SELECT,
+    const { listReadyForSales } = require("../services/sellableStock");
+    const results = await listReadyForSales({
+      facilityId,
+      allowSalesWithoutStock,
+      branchId,
     });
 
     await attachSalesLimitInfo(results, facilityId);
@@ -13171,6 +13098,126 @@ exports.updateDashboardWidgets = (req, res) => {
     });
 };
 
+exports.updateAgingPeriods = async (req, res) => {
+  const { businessId } = req.params;
+  const { aging_periods, user_id, kind } = req.body;
+  const {
+    normalizeAgingPeriods,
+    parseAgingConfig,
+    stringifyAgingConfig,
+  } = require("../utils/agingPeriods");
+
+  if (!businessId) {
+    return res.status(400).json({
+      success: false,
+      message: "businessId is required",
+    });
+  }
+
+  const side = kind === "payable" ? "payable" : "receivable";
+  let periods;
+  try {
+    periods = normalizeAgingPeriods(aging_periods);
+  } catch (err) {
+    return res.status(400).json({
+      success: false,
+      message: "aging_periods must be an array of day cutoffs",
+    });
+  }
+
+  let existing = null;
+  try {
+    const rows = await db.sequelize.query(
+      `SELECT aging_periods FROM business WHERE id = :businessId LIMIT 1`,
+      {
+        replacements: { businessId },
+        type: db.Sequelize.QueryTypes.SELECT,
+      },
+    );
+    existing = rows[0]?.aging_periods;
+  } catch (err) {
+    existing = null;
+  }
+
+  const config = parseAgingConfig(existing);
+  config[side] = periods;
+  const periodsJson = stringifyAgingConfig(config);
+
+  db.sequelize
+    .query(
+      `
+        UPDATE business
+        SET aging_periods = :aging_periods
+        WHERE id = :businessId
+      `,
+      {
+        replacements: {
+          aging_periods: periodsJson,
+          businessId,
+        },
+        type: db.Sequelize.QueryTypes.UPDATE,
+      },
+    )
+    .then(() => {
+      let query;
+      let replacements;
+      if (user_id) {
+        query = `
+          SELECT
+            b.*,
+            m.access_to,
+            m.functionalities
+          FROM business b
+          LEFT JOIN membership m ON m.business_id = b.id AND m.user_id = :user_id
+          WHERE b.id = :businessId
+        `;
+        replacements = { businessId, user_id };
+      } else {
+        query = `SELECT * FROM business WHERE id = :businessId`;
+        replacements = { businessId };
+      }
+      return db.sequelize.query(query, {
+        replacements,
+        type: db.Sequelize.QueryTypes.SELECT,
+      });
+    })
+    .then((businessRecords) => {
+      if (!businessRecords || businessRecords.length === 0) {
+        return res.status(404).json({
+          success: false,
+          message: "Business not found after update",
+        });
+      }
+
+      const updatedBusiness = businessRecords[0];
+      if (typeof updatedBusiness.dashboard_widgets === "string") {
+        try {
+          updatedBusiness.dashboard_widgets = JSON.parse(
+            updatedBusiness.dashboard_widgets,
+          );
+        } catch (e) {
+          // keep as string
+        }
+      }
+
+      res.json({
+        success: true,
+        message: "Aging periods updated",
+        business: updatedBusiness,
+        aging_periods: config,
+        kind: side,
+      });
+    })
+    .catch((err) => {
+      console.error("Error updating aging periods:", err);
+      res.status(500).json({
+        success: false,
+        message: "Server error. Could not update aging periods.",
+        err: err.message,
+      });
+    });
+};
+
 exports.getAccByHead = (req, res) => {
   const { head, facilityId } = req.params;
 
@@ -13561,16 +13608,12 @@ async function runPurchaseRequisitionQuery({
          b.revenue_account
        FROM requisition_details a
        LEFT JOIN products b
-         ON a.item_code COLLATE utf8mb4_unicode_ci = b.sku COLLATE utf8mb4_unicode_ci
-        AND (
+         ON a.item_code = b.sku        AND (
           b.facility_id IS NULL
-          OR a.facilityId COLLATE utf8mb4_unicode_ci = b.facility_id COLLATE utf8mb4_unicode_ci
-        )
-       WHERE a.pr_no COLLATE utf8mb4_unicode_ci = :pr_no COLLATE utf8mb4_unicode_ci
-         AND (
+          OR a.facilityId = b.facility_id        )
+       WHERE a.pr_no = :pr_no         AND (
            :facilityId = ''
-           OR a.facilityId COLLATE utf8mb4_unicode_ci = :facilityId COLLATE utf8mb4_unicode_ci
-         )
+           OR a.facilityId = :facilityId         )
        ORDER BY a.id ASC`,
       {
         replacements: { pr_no, facilityId: facilityId || "" },
@@ -15979,7 +16022,7 @@ exports.getExpenseBill = async (req, res) => {
         t.inclusive_type as tax_inclusive_type,
         t.rate_type as tax_rate_type
       FROM supplier_entries se
-      LEFT JOIN taxes t ON CAST(t.id AS CHAR) = CAST(se.link_id AS CHAR) AND t.facilityId = se.facilityId
+      LEFT JOIN taxes t ON t.id = se.link_id AND t.facilityId = se.facilityId
       WHERE se.receiptNo = :receiptNo
         AND se.facilityId = :facilityId
         AND se.type = 'tax'`,
@@ -20217,97 +20260,51 @@ async function fetchPartyBalancesByDrCr(facilityId, asAtDate = null) {
         agg.balance
       FROM (
         SELECT
-          transaction_ref,
-          SUM(
-            CASE
-              WHEN ref_key <> '' AND ABS(net) > 0 AND ABS(net) < 0.05 THEN 0
-              ELSE net
-            END
-          ) AS balance
-        FROM (
-          SELECT
-            transaction_ref,
-            COALESCE(NULLIF(TRIM(reference_number), ''), '') AS ref_key,
-            SUM(dr) - SUM(cr) AS net
-          FROM general_ledger
-          WHERE facility_id = :facilityId
-            AND (:asAtDate IS NULL OR transaction_date <= :asAtDate)
-            AND LOWER(COALESCE(type, '')) IN ('receivable', 'recevable')
-          GROUP BY
-            transaction_ref,
-            COALESCE(NULLIF(TRIM(reference_number), ''), '')
-        ) by_ref
-        GROUP BY transaction_ref
+          SUBSTRING_INDEX(transaction_ref, '-', 2) AS party_id,
+          SUM(dr) - SUM(cr) AS balance
+        FROM general_ledger
+        WHERE facility_id = :facilityId
+          AND (:asAtDate IS NULL OR transaction_date <= :asAtDate)
+          AND type IN ('receivable', 'recevable')
+        GROUP BY SUBSTRING_INDEX(transaction_ref, '-', 2)
       ) agg
-      INNER JOIN customers c
-        ON c.facilityId = :facilityId
-       AND c.customerNo = agg.transaction_ref
+      INNER JOIN (
+        SELECT
+          customerNo,
+          MAX(fullname) AS fullname,
+          MAX(company_name) AS company_name,
+          MAX(first_name) AS first_name,
+          MAX(last_name) AS last_name,
+          MAX(address) AS address,
+          MAX(phone) AS phone,
+          MAX(email) AS email
+        FROM customers
+        WHERE facilityId = :facilityId
+        GROUP BY customerNo
+      ) c ON c.customerNo = agg.party_id
       WHERE ABS(agg.balance) >= 0.05
-
-      UNION ALL
-
-      SELECT
-        'customer' AS party_type,
-        c.customerNo AS party_id,
-        COALESCE(
-          NULLIF(TRIM(c.fullname), ''),
-          NULLIF(TRIM(c.company_name), ''),
-          NULLIF(TRIM(CONCAT(IFNULL(c.first_name, ''), ' ', IFNULL(c.last_name, ''))), ''),
-          c.customerNo
-        ) AS party_name,
-        c.address,
-        c.phone,
-        c.email,
-        suffix.balance
-      FROM (
-        SELECT transaction_ref, balance
-        FROM (
-          SELECT
-            transaction_ref,
-            SUM(
-              CASE
-                WHEN ref_key <> '' AND ABS(net) > 0 AND ABS(net) < 0.05 THEN 0
-                ELSE net
-              END
-            ) AS balance
-          FROM (
-            SELECT
-              transaction_ref,
-              COALESCE(NULLIF(TRIM(reference_number), ''), '') AS ref_key,
-              SUM(dr) - SUM(cr) AS net
-            FROM general_ledger
-            WHERE facility_id = :facilityId
-              AND (:asAtDate IS NULL OR transaction_date <= :asAtDate)
-              AND LOWER(COALESCE(type, '')) IN ('receivable', 'recevable')
-            GROUP BY
-              transaction_ref,
-              COALESCE(NULLIF(TRIM(reference_number), ''), '')
-          ) by_ref
-          GROUP BY transaction_ref
-        ) rolled
-        WHERE transaction_ref LIKE '%-%-%'
-      ) suffix
-      INNER JOIN customers c
-        ON c.facilityId = :facilityId
-       AND suffix.transaction_ref LIKE CONCAT(c.customerNo, '-%')
-       AND suffix.transaction_ref <> c.customerNo
-      WHERE ABS(suffix.balance) >= 0.05
 
       UNION ALL
 
       SELECT
         'supplier' AS party_type,
         s.supplier_number AS party_id,
-        s.supplier_name AS party_name,
+        COALESCE(
+          NULLIF(TRIM(s.supplier_name), ''),
+          NULLIF(TRIM(s.company_name), ''),
+          s.supplier_number
+        ) AS party_name,
         s.address,
         s.phone,
         s.email,
-        COALESCE(open_ap.balance, 0) AS balance
+        open_ap.balance
       FROM (
-        SELECT party_ref, SUM(ref_net) AS balance
+        SELECT
+          SUBSTRING_INDEX(transaction_ref, '-', 2) AS party_id,
+          SUM(ref_net) AS balance
         FROM (
           SELECT
-            transaction_ref AS party_ref,
+            transaction_ref,
             LEAST(0, SUM(dr) - SUM(cr)) AS ref_net
           FROM general_ledger
           WHERE facility_id = :facilityId
@@ -20318,44 +20315,21 @@ async function fetchPartyBalancesByDrCr(facilityId, asAtDate = null) {
           GROUP BY transaction_ref, reference_number
           HAVING ABS(SUM(dr) - SUM(cr)) >= 0.05
         ) per_bill
-        GROUP BY party_ref
+        GROUP BY SUBSTRING_INDEX(transaction_ref, '-', 2)
       ) open_ap
-      INNER JOIN suppliersinfo s
-        ON s.facilityId = :facilityId
-       AND s.supplier_number = open_ap.party_ref
+      INNER JOIN (
+        SELECT
+          supplier_number,
+          MAX(supplier_name) AS supplier_name,
+          MAX(company_name) AS company_name,
+          MAX(address) AS address,
+          MAX(phone) AS phone,
+          MAX(email) AS email
+        FROM suppliersinfo
+        WHERE facilityId = :facilityId
+        GROUP BY supplier_number
+      ) s ON s.supplier_number = open_ap.party_id
       WHERE ABS(open_ap.balance) >= 0.05
-
-      UNION ALL
-
-      SELECT
-        'supplier' AS party_type,
-        s.supplier_number AS party_id,
-        s.supplier_name AS party_name,
-        s.address,
-        s.phone,
-        s.email,
-        suffix_ap.balance
-      FROM (
-        SELECT party_ref, SUM(ref_net) AS balance
-        FROM (
-          SELECT
-            transaction_ref AS party_ref,
-            LEAST(0, SUM(dr) - SUM(cr)) AS ref_net
-          FROM general_ledger
-          WHERE facility_id = :facilityId
-            AND (:asAtDate IS NULL OR transaction_date <= :asAtDate)
-            AND LOWER(COALESCE(type, '')) IN ('payable', 'payables', 'payment')
-            AND transaction_ref LIKE '%-%-%'
-          GROUP BY transaction_ref, reference_number
-          HAVING ABS(SUM(dr) - SUM(cr)) >= 0.05
-        ) per_bill
-        GROUP BY party_ref
-      ) suffix_ap
-      INNER JOIN suppliersinfo s
-        ON s.facilityId = :facilityId
-       AND suffix_ap.party_ref LIKE CONCAT(s.supplier_number, '-%')
-       AND suffix_ap.party_ref <> s.supplier_number
-      WHERE ABS(suffix_ap.balance) >= 0.05
     ) parties
     WHERE ABS(COALESCE(balance, 0)) >= 0.05
     ORDER BY party_name ASC
@@ -20512,8 +20486,8 @@ exports.getDebtorsCreditorsCombinedReport = async (req, res) => {
  * Deposit Report / Advance Report pages.
  *
  * Customer deposit balance: GL type = 'deposit', SUM(cr) - SUM(dr) per party.
- * Supplier advance balance: GL type IN ('accrued', 'advance'), SUM(dr) - SUM(cr),
- * plus payment debits that are not matched to a bill on the same reference.
+ * Supplier advance balance: unapplied accrued/advance plus unmatched
+ * overpayments plus goods-in-transit (same pool as Apply advance).
  * Both sides aggregate the ledger once. The deposit page only needs customers;
  * the advance page only needs suppliers.
  */
@@ -20522,46 +20496,49 @@ async function fetchDepositAdvanceBalances(facilityId, asAtDate = null, side = "
     replacements: { facilityId, asAtDate: asAtDate || null },
     type: QueryTypes.SELECT,
   };
+  const asAtFilter = `AND (:asAtDate IS NULL OR transaction_date <= :asAtDate)`;
   const [customerDepositRows, supplierAdvanceRows] = await Promise.all([
     side === "supplier"
       ? []
       : db.sequelize.query(
     `
     SELECT
-      c.customerNo AS party_id,
+      t.party_id,
       COALESCE(
         NULLIF(TRIM(c.fullname), ''),
         NULLIF(TRIM(c.store_name), ''),
         NULLIF(TRIM(c.company_name), ''),
-        c.customerNo
+        t.party_id
       ) AS party_name,
       c.address,
       c.phone,
       c.email,
-      COALESCE(dep.balance, 0) AS balance
-    FROM customers c
-    INNER JOIN (
+      t.balance
+    FROM (
       SELECT
-        c2.customerNo AS party_id,
-        SUM(agg.balance) AS balance
-      FROM customers c2
-      INNER JOIN (
-        SELECT
-          transaction_ref,
-          SUM(cr) - SUM(dr) AS balance
-        FROM general_ledger
-        WHERE facility_id = :facilityId
-          AND (:asAtDate IS NULL OR transaction_date <= :asAtDate)
-          AND LOWER(COALESCE(type, '')) = 'deposit'
-        GROUP BY transaction_ref
-      ) agg
-        ON agg.transaction_ref = c2.customerNo
-        OR agg.transaction_ref LIKE CONCAT(c2.customerNo, '-%')
-      WHERE c2.facilityId = :facilityId
-      GROUP BY c2.customerNo
-    ) dep ON dep.party_id = c.customerNo
-    WHERE c.facilityId = :facilityId
-    HAVING balance >= 0.05
+        SUBSTRING_INDEX(transaction_ref, '-', 2) AS party_id,
+        SUM(cr) - SUM(dr) AS balance
+      FROM general_ledger
+      WHERE facility_id = :facilityId
+        ${asAtFilter}
+        AND LOWER(COALESCE(type, '')) = 'deposit'
+        AND transaction_ref LIKE 'CUS-%'
+      GROUP BY SUBSTRING_INDEX(transaction_ref, '-', 2)
+    ) t
+    LEFT JOIN (
+      SELECT
+        customerNo,
+        MAX(fullname) AS fullname,
+        MAX(store_name) AS store_name,
+        MAX(company_name) AS company_name,
+        MAX(address) AS address,
+        MAX(phone) AS phone,
+        MAX(email) AS email
+      FROM customers
+      WHERE facilityId = :facilityId
+      GROUP BY customerNo
+    ) c ON c.customerNo = t.party_id
+    WHERE t.balance >= 0.05
     ORDER BY party_name ASC
     `,
     queryOpts,
@@ -20571,68 +20548,72 @@ async function fetchDepositAdvanceBalances(facilityId, asAtDate = null, side = "
       : db.sequelize.query(
     `
     SELECT
-      s.supplier_number AS party_id,
+      t.party_id,
       COALESCE(
-        NULLIF(TRIM(s.supplier_name), ''),
-        NULLIF(TRIM(s.company_name), ''),
-        s.supplier_number
+        NULLIF(TRIM(si.supplier_name), ''),
+        NULLIF(TRIM(si.company_name), ''),
+        t.party_id
       ) AS party_name,
-      s.address,
-      s.phone,
-      s.email,
-      COALESCE(adv.balance, 0) + COALESCE(prepaid.balance, 0) AS balance
-    FROM suppliersinfo s
+      si.address,
+      si.phone,
+      si.email,
+      GREATEST(t.accrued_bal, 0)
+        + GREATEST(COALESCE(p.prepaid_bal, 0), 0)
+        + GREATEST(t.git_bal, 0) AS balance
+    FROM (
+      SELECT
+        SUBSTRING_INDEX(transaction_ref, '-', 2) AS party_id,
+        SUM(CASE
+          WHEN LOWER(COALESCE(type, '')) IN ('accrued', 'advance', 'prepayment')
+          THEN dr - cr ELSE 0
+        END) AS accrued_bal,
+        SUM(CASE
+          WHEN LOWER(COALESCE(type, '')) IN ('goods_in_transit', 'git')
+          THEN dr - cr ELSE 0
+        END) AS git_bal
+      FROM general_ledger
+      WHERE facility_id = :facilityId
+        ${asAtFilter}
+        AND transaction_ref LIKE 'SUP-%'
+        AND LOWER(COALESCE(type, '')) IN (
+          'accrued', 'advance', 'prepayment',
+          'goods_in_transit', 'git',
+          'payable', 'payables', 'payment'
+        )
+      GROUP BY SUBSTRING_INDEX(transaction_ref, '-', 2)
+    ) t
     LEFT JOIN (
       SELECT
-        s2.supplier_number,
-        SUM(a.balance) AS balance
-      FROM suppliersinfo s2
-      INNER JOIN (
-        SELECT
-          transaction_ref,
-          SUM(dr) - SUM(cr) AS balance
-        FROM general_ledger
-        WHERE facility_id = :facilityId
-          AND (:asAtDate IS NULL OR transaction_date <= :asAtDate)
-          AND LOWER(COALESCE(type, '')) IN ('accrued', 'advance')
-        GROUP BY transaction_ref
-      ) a
-        ON a.transaction_ref = s2.supplier_number
-        OR a.transaction_ref LIKE CONCAT(s2.supplier_number, '-%')
-      WHERE s2.facilityId = :facilityId
-      GROUP BY s2.supplier_number
-    ) adv ON adv.supplier_number = s.supplier_number
+        supplier_number,
+        MAX(supplier_name) AS supplier_name,
+        MAX(company_name) AS company_name,
+        MAX(address) AS address,
+        MAX(phone) AS phone,
+        MAX(email) AS email
+      FROM suppliersinfo
+      WHERE facilityId = :facilityId
+      GROUP BY supplier_number
+    ) si ON si.supplier_number = t.party_id
     LEFT JOIN (
       SELECT
-        s2.supplier_number,
-        SUM(p.ref_net) AS balance
-      FROM suppliersinfo s2
-      INNER JOIN (
+        SUBSTRING_INDEX(transaction_ref, '-', 2) AS party_id,
+        SUM(ref_net) AS prepaid_bal
+      FROM (
         SELECT
           transaction_ref,
           GREATEST(0, SUM(dr) - SUM(cr)) AS ref_net
         FROM general_ledger
         WHERE facility_id = :facilityId
-          AND (:asAtDate IS NULL OR transaction_date <= :asAtDate)
+          ${asAtFilter}
+          AND transaction_ref LIKE 'SUP-%'
           AND LOWER(COALESCE(type, '')) IN ('payable', 'payables', 'payment')
-          AND transaction_ref IS NOT NULL
-          AND transaction_ref != ''
         GROUP BY transaction_ref
-      ) p
-        ON p.transaction_ref = s2.supplier_number
-        OR p.transaction_ref LIKE CONCAT(s2.supplier_number, '-%')
-      WHERE s2.facilityId = :facilityId
-      GROUP BY s2.supplier_number
-    ) prepaid ON prepaid.supplier_number = s.supplier_number
-    WHERE s.facilityId = :facilityId
-    GROUP BY
-      s.supplier_number,
-      s.supplier_name,
-      s.company_name,
-      s.address,
-      s.phone,
-      s.email
-    HAVING balance >= 0.05
+      ) x
+      GROUP BY SUBSTRING_INDEX(transaction_ref, '-', 2)
+    ) p ON p.party_id = t.party_id
+    WHERE GREATEST(t.accrued_bal, 0)
+      + GREATEST(COALESCE(p.prepaid_bal, 0), 0)
+      + GREATEST(t.git_bal, 0) >= 0.05
     ORDER BY party_name ASC
     `,
     queryOpts,
@@ -20886,7 +20867,7 @@ exports.getPartyDepositAdvanceLedger = async (req, res) => {
     }
     const isSupplier = String(partyType).trim().toLowerCase() === "supplier";
     const typeFilter = isSupplier
-      ? `IN ('accrued', 'advance')
+      ? `IN ('accrued', 'advance', 'prepayment', 'goods_in_transit', 'git')
         OR (
           LOWER(COALESCE(gl.type, '')) = 'payment'
           AND COALESCE(gl.dr, 0) > 0.0001
@@ -21048,7 +21029,7 @@ exports.getSupplierBalanceStatement = async (req, res) => {
             FROM general_ledger gl
             WHERE gl.facility_id = :facilityId
               AND (:asAtDate IS NULL OR gl.transaction_date <= :asAtDate)
-              AND LOWER(COALESCE(gl.type, '')) IN ('accrued', 'advance')
+              AND LOWER(COALESCE(gl.type, '')) IN ('accrued', 'advance', 'prepayment')
               AND (
                 gl.transaction_ref = :supplierNo
                 OR gl.transaction_ref LIKE CONCAT(:supplierNo, '-%')
@@ -21063,6 +21044,20 @@ exports.getSupplierBalanceStatement = async (req, res) => {
             WHERE gl.facility_id = :facilityId
               AND (:asAtDate IS NULL OR gl.transaction_date <= :asAtDate)
               AND LOWER(COALESCE(gl.type, '')) IN ('payable', 'payables', 'payment')
+              AND (
+                gl.transaction_ref = :supplierNo
+                OR gl.transaction_ref LIKE CONCAT(:supplierNo, '-%')
+              )
+          ), 0)
+          + COALESCE((
+            SELECT GREATEST(
+              0,
+              COALESCE(SUM(gl.dr), 0) - COALESCE(SUM(gl.cr), 0)
+            )
+            FROM general_ledger gl
+            WHERE gl.facility_id = :facilityId
+              AND (:asAtDate IS NULL OR gl.transaction_date <= :asAtDate)
+              AND LOWER(COALESCE(gl.type, '')) IN ('goods_in_transit', 'git')
               AND (
                 gl.transaction_ref = :supplierNo
                 OR gl.transaction_ref LIKE CONCAT(:supplierNo, '-%')
@@ -21191,27 +21186,33 @@ exports.getOutstandingPayableInvoices = async (req, res) => {
         AND s.facilityId = i.facility_id
       LEFT JOIN (
         SELECT
-          reference_number AS invoice_ref,
-          facility_id,
+          gl.reference_number AS invoice_ref,
+          gl.facility_id,
           SUM(
             CASE
-              WHEN type = 'bank' THEN cr
-              WHEN type = 'payment' THEN dr
+              WHEN gl.type = 'bank' THEN gl.cr
+              WHEN gl.type = 'payment' THEN gl.dr
               ELSE 0
             END
           ) AS total_paid
-        FROM general_ledger
-        WHERE type IN ('bank', 'payment')
-          AND facility_id = :facilityId
-          AND reference_number IS NOT NULL
-          AND reference_number != ''
-        GROUP BY reference_number, facility_id
+        FROM general_ledger gl
+        INNER JOIN invoices inv
+          ON inv.invoice_ref = gl.reference_number
+          AND inv.facility_id = gl.facility_id
+          AND inv.type = 'purchase'
+        WHERE gl.type IN ('bank', 'payment')
+          AND gl.facility_id = :facilityId
+        GROUP BY gl.reference_number, gl.facility_id
       ) payments
         ON payments.invoice_ref = i.invoice_ref
         AND payments.facility_id = i.facility_id
       WHERE i.type = 'purchase'
         AND i.facility_id = :facilityId
         ${supplierFilter}
+        AND GREATEST(
+          i.amount - LEAST(GREATEST(COALESCE(payments.total_paid, 0), 0), i.amount),
+          0
+        ) > 0.009
       ORDER BY ${orderClause};
     `;
 
@@ -22849,7 +22850,8 @@ exports.getVatHeadPosition = async (req, res) => {
 
 exports.getFinancialDashboardOverview = async (req, res) => {
   try {
-    const { facilityId, from, to, asOf } = req.query;
+    const { facilityId, from, to, agingPeriods, payableAgingPeriods } =
+      req.query;
 
     if (!facilityId) {
       return res.status(400).json({
@@ -22858,125 +22860,17 @@ exports.getFinancialDashboardOverview = async (req, res) => {
       });
     }
 
-    const convertDate = (dateStr) => {
-      if (!dateStr) return null;
-      const parts = dateStr.split("-");
-      if (parts.length === 3) {
-        if (parts[0].length === 4) return dateStr;
-        return `${parts[2]}-${parts[1]}-${parts[0]}`;
-      }
-      return dateStr;
-    };
-
-    const today = asOf
-      ? moment(convertDate(asOf), "YYYY-MM-DD").toDate()
-      : new Date();
-    const { fromDate: last30From, toDate: last30To } =
-      getDateRangeLast30Days(today);
-
+    const startedAt = Date.now();
     const overview = await buildFinancialDashboardOverview(db.sequelize, {
       facilityId,
       from,
       to,
+      agingPeriods,
+      payableAgingPeriods,
     });
-
-    const salesInvoices = await fetchEnrichedSalesInvoices(
-      db.sequelize,
-      facilityId,
+    console.log(
+      `[FinancialDashboard] overview ${facilityId} ${Date.now() - startedAt}ms`,
     );
-    const receivableMetrics = aggregateReceivableMetrics(salesInvoices, today);
-    const paidLast30Days = await sumPaymentsReceivedInPeriod(
-      db.sequelize,
-      facilityId,
-      last30From,
-      last30To,
-    );
-
-    const purchaseInvoices = await db.sequelize.query(
-      `
-        SELECT
-          i.amount,
-          COALESCE(payments.total_paid, 0) AS total_paid,
-          (i.amount - COALESCE(payments.total_paid, 0)) AS amount_due,
-          i.due_date
-        FROM invoices i
-        LEFT JOIN (
-          SELECT
-            reference_number AS transaction_ref,
-            facility_id,
-            SUM(
-              CASE
-                WHEN type = 'bank' THEN cr
-                WHEN type = 'payment' THEN dr
-                ELSE 0
-              END
-            ) AS total_paid
-          FROM general_ledger
-          WHERE type IN ('bank', 'payment')
-            AND facility_id = :facilityId
-            AND reference_number IS NOT NULL
-            AND reference_number != ''
-          GROUP BY reference_number, facility_id
-        ) payments
-          ON payments.transaction_ref = i.invoice_ref
-          AND payments.facility_id = i.facility_id
-        WHERE i.type = 'purchase'
-          AND i.facility_id = :facilityId
-      `,
-      {
-        replacements: { facilityId },
-        type: db.sequelize.QueryTypes.SELECT,
-      },
-    );
-
-    let billsUnpaid = 0;
-    let billsOverdue = 0;
-    purchaseInvoices.forEach((invoice) => {
-      const amountDue = parseFloat(invoice.amount_due || 0);
-      if (amountDue <= 0) return;
-      billsUnpaid += amountDue;
-      const dueDate = invoice.due_date
-        ? startOfLocalDay(invoice.due_date)
-        : null;
-      if (dueDate && startOfLocalDay(today) > dueDate) {
-        billsOverdue += amountDue;
-      }
-    });
-
-    const billsPaidLast30 = await db.sequelize.query(
-      `
-        SELECT COALESCE(SUM(gl.cr), 0) AS total_paid
-        FROM general_ledger gl
-        INNER JOIN invoices i
-          ON i.invoice_ref = gl.reference_number
-          AND i.facility_id = gl.facility_id
-          AND i.type = 'purchase'
-        WHERE gl.facility_id = :facilityId
-          AND LOWER(gl.type) IN ('bank', 'payment')
-          AND gl.cr > 0
-          AND DATE(gl.transaction_date) BETWEEN DATE(:fromDate) AND DATE(:toDate)
-      `,
-      {
-        replacements: { facilityId, fromDate: last30From, toDate: last30To },
-        type: db.sequelize.QueryTypes.SELECT,
-      },
-    );
-
-    overview.invoicesSummary = {
-      notDueYet: receivableMetrics.notDueYet,
-      overdue: receivableMetrics.overdue,
-      totalOutstanding: receivableMetrics.totalReceivable,
-      paidLast30Days,
-      asOfDate: getLocalDateStr(today),
-    };
-
-    overview.billsToPay = {
-      unpaid: billsUnpaid,
-      overdue: billsOverdue,
-      notDueYet: Math.max(0, billsUnpaid - billsOverdue),
-      paidLast30Days: parseFloat(billsPaidLast30[0]?.total_paid || 0),
-      asOfDate: getLocalDateStr(today),
-    };
 
     return res.status(200).json({
       success: true,

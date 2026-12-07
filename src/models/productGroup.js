@@ -33,7 +33,7 @@ module.exports = (sequelize, DataTypes) => {
       facility_id: {
         type: DataTypes.STRING(50),
         allowNull: false,
-        collate: "latin1_swedish_ci",
+        collate: "utf8mb4_unicode_ci",
         references: {
           model: "business",
           key: "id",

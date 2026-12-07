@@ -89,10 +89,10 @@ function jsonObjectSql(rowAlias, columns) {
 
 function rowPkSql(rowAlias, pkCols) {
   if (pkCols.length === 1) {
-    return `CAST(${rowAlias}.${quoteIdent(pkCols[0])} AS CHAR(191))`;
+    return `CONCAT(${rowAlias}.${quoteIdent(pkCols[0])})`;
   }
   return `CONCAT_WS('|', ${pkCols
-    .map((c) => `CAST(${rowAlias}.${quoteIdent(c)} AS CHAR(64))`)
+    .map((c) => `CONCAT(${rowAlias}.${quoteIdent(c)})`)
     .join(", ")})`;
 }
 
@@ -139,7 +139,7 @@ async function installTableTriggers(queryInterface, sequelize, table) {
           'INSERT',
           ${facilitySql("NEW", facilityCol)},
           ${rowPkSql("NEW", pkCols)},
-          NULLIF(CAST(@aa_audit_user_id AS CHAR(50)), ''),
+          NULLIF(CONCAT(@aa_audit_user_id), ''),
           NULL,
           ${jsonObjectSql("NEW", columns)},
           NOW()
@@ -157,7 +157,7 @@ async function installTableTriggers(queryInterface, sequelize, table) {
           'UPDATE',
           ${facilitySql("NEW", facilityCol)},
           ${rowPkSql("NEW", pkCols)},
-          NULLIF(CAST(@aa_audit_user_id AS CHAR(50)), ''),
+          NULLIF(CONCAT(@aa_audit_user_id), ''),
           ${jsonObjectSql("OLD", columns)},
           ${jsonObjectSql("NEW", columns)},
           NOW()
@@ -175,7 +175,7 @@ async function installTableTriggers(queryInterface, sequelize, table) {
           'DELETE',
           ${facilitySql("OLD", facilityCol)},
           ${rowPkSql("OLD", pkCols)},
-          NULLIF(CAST(@aa_audit_user_id AS CHAR(50)), ''),
+          NULLIF(CONCAT(@aa_audit_user_id), ''),
           ${jsonObjectSql("OLD", columns)},
           NULL,
           NOW()

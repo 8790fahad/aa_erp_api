@@ -513,6 +513,13 @@ module.exports = (sequelize, DataTypes) => {
         allowNull: true,
         comment: "Powered-by / Nexifour line printed on sales invoices",
       },
+      aging_periods: {
+        type: DataTypes.STRING(255),
+        allowNull: true,
+        defaultValue: "[30,60,90]",
+        comment:
+          "JSON array of overdue day cutoffs for AR/AP aging, e.g. [30,60,90]",
+      },
     },
     {
       tableName: "business",

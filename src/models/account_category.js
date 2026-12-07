@@ -177,7 +177,7 @@ module.exports = (sequelize, DataTypes) => {
     if (/^[1-5]\d{3}00$/.test(pc)) {
       const prefix = pc.slice(0, 4);
       const grouped = await sequelize.query(
-        `SELECT COALESCE(MAX(CAST(code AS UNSIGNED)), 0) AS maxcode
+        `SELECT COALESCE(MAX(code + 0), 0) AS maxcode
          FROM account_category
          WHERE facility_id = :facilityId
            AND code REGEXP '^[1-5][0-9]{5}$'
@@ -199,7 +199,7 @@ module.exports = (sequelize, DataTypes) => {
     }
 
     const rows = await sequelize.query(
-      `SELECT COALESCE(MAX(CAST(SUBSTRING(code, 2, 5) AS UNSIGNED)), 0) AS maxseq
+      `SELECT COALESCE(MAX(SUBSTRING(code, 2, 5) + 0), 0) AS maxseq
        FROM account_category
        WHERE facility_id = :facilityId
          AND code REGEXP '^[1-5][0-9]{5}$'

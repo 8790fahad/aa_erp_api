@@ -7,6 +7,7 @@ const inventoryCtrl = require("./inventory");
 const { STORE_ENTRY_TYPE } = require("../constants/storeEntryTypes");
 const { snapPurchaseUnitCost } = require("../utils/purchaseUnitCost");
 const { notifyWorkflowPosting, WORKFLOW_NEXT } = require("../services/workflowMail");
+const { sqlEq: skuEq } = require("../utils/sqlCollate");
 
 /**
  * Goods Transfer flow:
@@ -28,9 +29,6 @@ const { notifyWorkflowPosting, WORKFLOW_NEXT } = require("../services/workflowMa
 
 const ZONE = "for sales";
 const SELLABLE_ZONES = ["for sales", "for sale"];
-/** Normalize mixed latin1 / utf8mb4 columns before comparing. */
-const skuEq = (a, b) =>
-  `CONVERT(${a} USING utf8mb4) COLLATE utf8mb4_general_ci = CONVERT(${b} USING utf8mb4) COLLATE utf8mb4_general_ci`;
 
 const userDisplayName = (user) => {
   if (!user) return "User";
@@ -86,7 +84,7 @@ async function getAvailableQty({
        FROM store_entries se
       WHERE se.product_id = :sku
         AND se.facilityId = :facilityId
-        AND LOWER(TRIM(se.branch_name)) IN (${zoneList})
+        AND se.branch_name_norm IN (${zoneList})
         ${branchFilter}
         ${expiryFilter}`,
     {
@@ -130,7 +128,7 @@ async function resolveExpiryForTransfer({
        FROM store_entries se
       WHERE se.product_id = :sku
         AND se.facilityId = :facilityId
-        AND LOWER(TRIM(se.branch_name)) IN (${zoneList})
+        AND se.branch_name_norm IN (${zoneList})
         AND se.branchId = :branchId
       GROUP BY expiry_day
      HAVING balance > 0.000001
