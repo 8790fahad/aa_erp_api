@@ -2049,25 +2049,13 @@ const lastPositiveVatFromStoreRows = (rows) => {
 function mapValuationMethodKey(invEvM) {
   const raw = String(invEvM || "Weighted Average Cost").trim();
   const upper = raw.toUpperCase().replace(/[_-]+/g, " ");
-  if (
-    raw === "Weighted Average Cost" ||
-    upper === "WAC" ||
-    upper === "AVCO" ||
-    upper === "AVERAGE"
-  ) {
-    return "WAC";
-  }
   if (upper === "FIFO") return "FIFO";
   if (upper === "LIFO") return "LIFO";
-  if (
-    raw === "Batch by Batch" ||
-    upper === "BATCH" ||
-    upper === "BATCH BY BATCH" ||
-    upper === "SPECIFIC"
-  ) {
-    return "BATCH";
-  }
   return "WAC";
+}
+
+function displayValuationMethodKey(key) {
+  return key === "WAC" ? "AVCO" : key;
 }
 
 function lotKeyFromRow(row) {
@@ -2587,7 +2575,9 @@ exports.getWipInventory = async (req, res) => {
           available_quantity: qty,
           stock_quantity: qty,
           unit_cost: unitCost,
-          valuation_method: useDefaultCost ? "default_cost" : methodKey,
+          valuation_method: useDefaultCost
+            ? "default_cost"
+            : displayValuationMethodKey(methodKey),
         };
       }),
     );
@@ -4567,7 +4557,9 @@ exports.getProductUnitCost = async (req, res) => {
       data: {
         sku,
         unit_cost: unitCost,
-        valuation_method: useDefaultCost ? "default_cost" : methodKey,
+        valuation_method: useDefaultCost
+          ? "default_cost"
+          : displayValuationMethodKey(methodKey),
         default_valuation_source: business?.default_valuation_source ?? null,
         inventory_valuation_method: business?.inv_ev_m ?? null,
         valuation_frequency: business?.valuation_date ?? null,

@@ -65,6 +65,13 @@ function isLifoValuationMethod(method) {
   return raw === "LIFO";
 }
 
+function normalizeValuationMethod(method) {
+  if (isLifoValuationMethod(method)) return "LIFO";
+  const raw = String(method || "").trim().toUpperCase().replace(/[_-]+/g, " ");
+  if (raw === "FIFO") return "FIFO";
+  return "AVCO";
+}
+
 /** Purchase price cleans kobo. Batch cost keeps the figure stored on the receipt. */
 function usesPurchasePrice(mode) {
   const raw = String(mode || "PURCHASE")
@@ -592,7 +599,7 @@ exports.getInventoryValuationReport = async (req, res) => {
     const {
       facilityId,
       asOfDate,
-      valuationMethod = "BATCH",
+      valuationMethod: rawValuationMethod = "AVCO",
       costPriceMode = "PURCHASE",
       branchId,
       warehouseId,
@@ -600,6 +607,8 @@ exports.getInventoryValuationReport = async (req, res) => {
       sku,
       category,
     } = req.body;
+
+    const valuationMethod = normalizeValuationMethod(rawValuationMethod);
 
     if (!facilityId || !asOfDate) {
       return res.status(400).json({
@@ -767,12 +776,14 @@ exports.getInventoryValuationCostLayers = async (req, res) => {
       sku,
       branchId,
       warehouseId,
-      valuationMethod,
+      valuationMethod: rawLayerMethod,
       costPriceMode = "PURCHASE",
       referenceNumber,
       unitCost,
       costPrice,
     } = req.body;
+
+    const valuationMethod = normalizeValuationMethod(rawLayerMethod);
 
     if (!facilityId || !asOfDate || !sku) {
       return res.status(400).json({
@@ -903,14 +914,17 @@ exports.getInventoryValuationCostLayers = async (req, res) => {
       }
     }
 
+    const useAverage = isAvcoValuationMethod(valuationMethod);
     const remainingByAmount = new Map();
     const shownLayers = [];
     for (const bucket of buckets.values()) {
       for (const layer of bucket.layers) {
         if (layer.qty <= 0.0001) continue;
         const costKey = unitCostForReport(layer.cost || 0).toFixed(2);
-        if (wantedSnap && costKey !== wantedSnap) continue;
-        if (wantedRef && layer.ref !== wantedRef) continue;
+        // AVCO displays the average unit cost; that figure will not match any
+        // remaining receipt, so do not use it to hide the layers.
+        if (!useAverage && wantedSnap && costKey !== wantedSnap) continue;
+        if (!useAverage && wantedRef && layer.ref !== wantedRef) continue;
         const warehouse = layer.warehouse || bucket.warehouse || "";
         const key = `${warehouse}|${costKey}`;
         if (!remainingByAmount.has(key)) {
@@ -953,11 +967,10 @@ exports.getInventoryValuationCostLayers = async (req, res) => {
     const batchQty = remainingBatches.reduce((s, r) => s + r.qty, 0);
     const batchValue = remainingBatches.reduce((s, r) => s + r.value, 0);
     const remainingAvco = batchQty > 0 ? batchValue / batchQty : 0;
-    const useAverage = isAvcoValuationMethod(valuationMethod);
-    const shownUnitCost = wantedCost
-      ? Number(wantedCost)
-      : useAverage
-        ? remainingAvco
+    const shownUnitCost = useAverage
+      ? remainingAvco
+      : wantedCost
+        ? Number(wantedCost)
         : remainingBatches[0]?.cost_price || remainingAvco;
     const shownByCost = useAverage
       ? [
@@ -1002,10 +1015,12 @@ exports.getInventoryValuationCostLayers = async (req, res) => {
           totalValue: batchValue,
         },
         formula: {
-          method: useAverage ? "AVCO" : "BATCH",
+          method: valuationMethod,
           expression: useAverage
             ? "Remaining unsold layers only: SUM(remaining qty × receipt cost) ÷ SUM(remaining qty). Sold receipts and the current product cost price are excluded."
-            : "Remaining stock keeps the cost stored on each unsold receipt. A later purchase is shown on its own line and does not change earlier stock.",
+            : valuationMethod === "LIFO"
+              ? "LIFO: newest unsold receipts are sold first. Each remaining purchase amount stays on its own line."
+              : "FIFO: oldest unsold receipts are sold first. Each remaining purchase amount stays on its own line.",
           asOfDate,
         },
       },

@@ -35,29 +35,20 @@ function storeZoneForItemType(itemType) {
 function mapValuationMethodKey(invEvM) {
   const raw = String(invEvM || "Weighted Average Cost").trim();
   const upper = raw.toUpperCase().replace(/[_-]+/g, " ");
-  if (raw === "Weighted Average Cost" || upper === "WAC" || upper === "AVCO") {
-    return "WAC";
-  }
   if (upper === "FIFO") return "FIFO";
   if (upper === "LIFO") return "LIFO";
-  if (
-    raw === "Batch by Batch" ||
-    upper === "BATCH" ||
-    upper === "BATCH BY BATCH" ||
-    upper === "SPECIFIC"
-  ) {
-    return "BATCH";
-  }
   return "WAC";
 }
 
-function valuationMethodLabel(key, invEvM) {
+function displayValuationMethodKey(key) {
   const k = String(key || "").toUpperCase();
-  if (k === "WAC") return "Weighted Average Cost (WAC)";
-  if (k === "FIFO") return "First In, First Out (FIFO)";
-  if (k === "LIFO") return "Last In, First Out (LIFO)";
-  if (k === "BATCH") return "Batch by Batch (each purchase)";
-  return String(invEvM || key || "Weighted Average Cost");
+  if (k === "FIFO") return "FIFO";
+  if (k === "LIFO") return "LIFO";
+  return "AVCO";
+}
+
+function valuationMethodLabel(key) {
+  return displayValuationMethodKey(key);
 }
 
 /** Case-insensitive product name match within a facility (optional exclude id for edits). */
@@ -523,11 +514,8 @@ exports.getProductsList = async (req, res) => {
         outOfStockProducts,
         totalInventoryValue,
         totalSalesValue,
-        valuation_method: valuationMethod,
-        valuation_method_label: valuationMethodLabel(
-          valuationMethod,
-          business?.inv_ev_m,
-        ),
+        valuation_method: displayValuationMethodKey(valuationMethod),
+        valuation_method_label: valuationMethodLabel(valuationMethod),
         inv_ev_m: business?.inv_ev_m || null,
         default_valuation_source:
           business?.default_valuation_source || "default_cost",

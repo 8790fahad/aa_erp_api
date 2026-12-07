@@ -10070,18 +10070,28 @@ exports.updateInventoryValMethod = async (req, res) => {
     const { method, user_id, facilityId } = req.params;
     const { valuation_date } = req.body;
 
-    // Validate method
-    const validMethods = [
-      "Weighted Average Cost",
-      "LIFO",
-      "FIFO",
-      "Batch by Batch",
-    ];
-    if (!validMethods.includes(method)) {
+    const methodAliases = {
+      avco: "Weighted Average Cost",
+      wac: "Weighted Average Cost",
+      average: "Weighted Average Cost",
+      "weighted average cost": "Weighted Average Cost",
+      fifo: "FIFO",
+      lifo: "LIFO",
+    };
+    let rawMethod = String(method || "");
+    try {
+      rawMethod = decodeURIComponent(rawMethod);
+    } catch (_err) {
+      /* keep raw */
+    }
+    const normalizedMethod =
+      methodAliases[rawMethod.trim().toLowerCase()] || rawMethod.trim();
+    const validMethods = ["Weighted Average Cost", "LIFO", "FIFO"];
+    if (!validMethods.includes(normalizedMethod)) {
       return res.status(400).json({
         success: false,
         message:
-          "Invalid inventory valuation method. Must be one of: Weighted Average Cost, LIFO, FIFO, Batch by Batch",
+          "Invalid inventory valuation method. Must be one of: AVCO, LIFO, FIFO",
       });
     }
 
@@ -10095,8 +10105,7 @@ exports.updateInventoryValMethod = async (req, res) => {
       });
     }
 
-    // Prepare update object
-    const updateData = { inv_ev_m: method };
+    const updateData = { inv_ev_m: normalizedMethod };
     if (valuation_date) {
       updateData.valuation_date = valuation_date;
     }

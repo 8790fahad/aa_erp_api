@@ -5709,6 +5709,7 @@ exports.completeSeparation = async (req, res) => {
 
 const SUPERUSER_KEYS = ["Administrator", "Super Administrator", "Admin"];
 const REPRINT_GOODS_ISSUE_PRIVILEGE = "Reprint Goods Issue Note";
+const SPECIAL_INVOICE_TREATMENT_PRIVILEGE = "Special Invoice Treatment";
 const WAREHOUSE_COLLECT_PRIVILEGES = [
   "Warehouse Collection",
   "Warehouse Requests",
@@ -6674,6 +6675,17 @@ exports.applySpecialInvoiceTreatment = async (req, res) => {
       return res.status(400).json({
         success: false,
         message: "facilityId and saleCodes are required",
+      });
+    }
+    const actorId = req.user?.id || updated_by;
+    const allowed = await userHasMembershipPrivileges(facilityId, actorId, [
+      SPECIAL_INVOICE_TREATMENT_PRIVILEGE,
+    ]);
+    if (!allowed) {
+      await transaction.rollback();
+      return res.status(403).json({
+        success: false,
+        message: "You do not have Special Invoice Treatment permission.",
       });
     }
     if (!SPECIAL_TREATMENT_ACTIONS.has(action)) {

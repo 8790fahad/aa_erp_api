@@ -48,28 +48,37 @@ opts.algorithms = ["HS256"];
 module.exports = (passport) => {
   passport.use(
     new JwtStrategy(opts, (jwt_payload, done) => {
-      Users.findOne({ where: { id: jwt_payload.id } })
+      return Users.findOne({
+        where: { id: jwt_payload.id },
+        attributes: [
+          "id",
+          "facilityId",
+          "username",
+          "firstname",
+          "lastname",
+          "email",
+          "phone",
+          "role",
+          "departmentId",
+          "status",
+        ],
+      })
         .then((user) => {
-          if (user) {
-            const userRole = user.dataValues.role;
-            const designation = mapRoleToDesignation(userRole);
-
-            const userObj = {
-              id: user.dataValues.id,
-              facilityId: user.dataValues.facilityId,
-              username: user.dataValues.username,
-              firstname: user.dataValues.firstname,
-              lastname: user.dataValues.lastname,
-              email: user.dataValues.email,
-              phone: user.dataValues.phone,
-              role: userRole,
-              designation: designation,
-              departmentId: user.dataValues.departmentId,
-              status: user.dataValues.status,
-            };
-            return done(null, userObj);
-          }
-          return done(null, false);
+          if (!user) return done(null, false);
+          const userRole = user.role;
+          return done(null, {
+            id: user.id,
+            facilityId: user.facilityId,
+            username: user.username,
+            firstname: user.firstname,
+            lastname: user.lastname,
+            email: user.email,
+            phone: user.phone,
+            role: userRole,
+            designation: mapRoleToDesignation(userRole),
+            departmentId: user.departmentId,
+            status: user.status,
+          });
         })
         .catch((err) => {
           console.error("[passport] JWT user lookup failed:", err.message);

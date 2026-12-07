@@ -446,7 +446,6 @@ module.exports = (sequelize, DataTypes) => {
           "Weighted Average Cost",
           "LIFO",
           "FIFO",
-          "Batch by Batch",
         ),
         allowNull: false,
         defaultValue: "Weighted Average Cost",
