@@ -19,6 +19,7 @@ const {
 const { balanceLedgerEntries } = require("../utils/ledgerBalance");
 
 const { sqlEq, sqlCol } = require("../utils/sqlCollate");
+const { toBankAccountId } = require("../utils/bankAccountId");
 
 async function resolveSaleExpiry() {
   return resolveStockOutExpiry();
@@ -4210,7 +4211,7 @@ exports.createSale = async (req, res) => {
         cr: Number(cr.toFixed(2)),
         account_description: account.description,
         transaction_description: desc || account.description,
-        bank_account_id: extras.bank_account_id ?? "",
+        bank_account_id: toBankAccountId(extras.bank_account_id),
         reference_number: saleRef,
         purpose_of_payment: extras.purpose_of_payment ?? salePurpose,
         payee: `${customer.customerNo} — ${customer.fullname || ""}`.trim(),
@@ -5334,7 +5335,7 @@ exports.createSale = async (req, res) => {
             }${explicitLineDiscount > 0 ? lineDiscMarker : ""}` || product.name,
           qty_in: 0,
           qty_out: product.item_type === "Service" ? qty : qty,
-          bank_account_id: "",
+          bank_account_id: null,
           cost: price,
           facilityId,
           mode_of_payment: isProBono
@@ -5609,7 +5610,7 @@ exports.createSale = async (req, res) => {
             type: "deposit",
             mode_of_payment: "CREDIT",
             link_id: saleRef,
-            bank_account_id: "",
+            bank_account_id: null,
             receiptNo: saleRef,
             facilityId,
             branch_id: saleBranchId || null,
@@ -5702,7 +5703,7 @@ exports.createSale = async (req, res) => {
           } - ${saleRef}`,
           qty_in: 0,
           qty_out: 0,
-          bank_account_id: "",
+          bank_account_id: null,
           cost: discount_amount,
           facilityId,
           mode_of_payment: "CREDIT",
@@ -5769,7 +5770,7 @@ exports.createSale = async (req, res) => {
             description: `${tax.name || tax.description} - ${saleRef}`,
             qty_in: 0,
             qty_out: 0,
-            bank_account_id: "",
+            bank_account_id: null,
             cost: finalTaxAmount,
             facilityId,
             branch_id: saleBranchId || null,
@@ -5828,7 +5829,7 @@ exports.createSale = async (req, res) => {
             `Sale payment (${modeLabel}) [${customerPartyLabel}] — ${saleRef}`,
             customerCodeLabel,
             {
-              bank_account_id: split.bankAccountId || "",
+              bank_account_id: toBankAccountId(split.bankAccountId),
               purpose_of_payment: "Cash Sale",
               mode_of_payment: modeLabel,
             },
@@ -5864,7 +5865,7 @@ exports.createSale = async (req, res) => {
             link_id: saleRef,
             type: "deposit",
             receiptNo: saleRef,
-            bank_account_id: split.bankAccountId || "",
+            bank_account_id: toBankAccountId(split.bankAccountId),
             cheque_no:
               modeLabel === "cheque"
                 ? String(cheque_number || "").trim()
@@ -5884,7 +5885,7 @@ exports.createSale = async (req, res) => {
           `Cash sale payment [${customerPartyLabel}] — ${saleRef}`,
           customerCodeLabel,
           {
-            bank_account_id: resolvedBankAccountId || "",
+            bank_account_id: toBankAccountId(resolvedBankAccountId),
             purpose_of_payment: "Cash Sale",
             mode_of_payment: cashModeOfPayment,
           }
@@ -5920,7 +5921,7 @@ exports.createSale = async (req, res) => {
           link_id: saleRef,
           type: "deposit",
           receiptNo: saleRef,
-          bank_account_id: resolvedBankAccountId || "",
+          bank_account_id: toBankAccountId(resolvedBankAccountId),
           cheque_no:
             cashModeOfPayment === "cheque"
               ? String(cheque_number || "").trim()

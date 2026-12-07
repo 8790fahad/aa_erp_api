@@ -1,4 +1,5 @@
 "use strict";
+const { bankAccountIdField } = require("../utils/bankAccountId");
 module.exports = (sequelize, DataTypes) => {
   const CustomerEntry = sequelize.define(
     "CustomerEntry",
@@ -12,7 +13,7 @@ module.exports = (sequelize, DataTypes) => {
       description: { type: DataTypes.STRING },
       qty_in: { type: DataTypes.FLOAT, defaultValue: 0 },
       qty_out: { type: DataTypes.FLOAT, defaultValue: 0 },
-      bank_account_id: { type: DataTypes.INTEGER, allowNull: true },
+      bank_account_id: bankAccountIdField(DataTypes),
       cost: { type: DataTypes.FLOAT, defaultValue: 0 },
       // tax_type: { type: DataTypes.ENUM("inclusive", "exclusive") },
       facilityId: {

@@ -13,6 +13,7 @@ const {
   classifyCollectionMode,
 } = require("../utils/tillCollections");
 const { isWalkInCustomer, parseCreditLimitValue } = require("../utils/customerKind");
+const { toBankAccountId } = require("../utils/bankAccountId");
 const {
   SALE_WORKFLOW_STAGES,
   nextStageFor,
@@ -4832,10 +4833,10 @@ exports.cashierConfirmPayment = async (req, res) => {
       }
 
       let accountCode = null;
-      let bankAccountId = "";
+      let bankAccountId = null;
       if (mode === "cash") {
         accountCode = split.accountHead?.head || split.account_code || null;
-        bankAccountId = accountCode || "";
+        bankAccountId = toBankAccountId(accountCode);
         if (!accountCode) {
           await transaction.rollback();
           return res.status(400).json({
@@ -4888,7 +4889,7 @@ exports.cashierConfirmPayment = async (req, res) => {
           });
         }
         accountCode = bank.head;
-        bankAccountId = String(bankId);
+        bankAccountId = toBankAccountId(bankId);
       }
 
       const payAccount = await db.AccountCategory.findOne({
@@ -4917,7 +4918,7 @@ exports.cashierConfirmPayment = async (req, res) => {
         cr: 0,
         account_description: payAccount.description,
         transaction_description: `Sale payment (${modeLabel}) [${customerPartyLabel}] — ${saleRef}`,
-        bank_account_id: bankAccountId,
+        bank_account_id: toBankAccountId(bankAccountId),
         reference_number: saleRef,
         purpose_of_payment: "Cash Sale",
         payee: `${customerCodeLabel} — ${row.customer_name || ""}`.trim(),
@@ -4939,7 +4940,7 @@ exports.cashierConfirmPayment = async (req, res) => {
         cr: payAmt,
         account_description: receivableAccount.description,
         transaction_description: `Sale settlement (${modeLabel}) [${customerPartyLabel}] — ${saleRef}`,
-        bank_account_id: "",
+        bank_account_id: null,
         reference_number: saleRef,
         purpose_of_payment: "Cash Sale",
         payee: `${customerCodeLabel} — ${row.customer_name || ""}`.trim(),
@@ -4966,7 +4967,7 @@ exports.cashierConfirmPayment = async (req, res) => {
           link_id: saleRef,
           type: "deposit",
           receiptNo: saleRef,
-          bank_account_id: bankAccountId,
+          bank_account_id: toBankAccountId(bankAccountId),
           created_by: updated_by || null,
         },
         { transaction },

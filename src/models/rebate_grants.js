@@ -1,5 +1,7 @@
 "use strict";
 
+const { bankAccountIdField } = require("../utils/bankAccountId");
+
 module.exports = (sequelize, DataTypes) => {
   const RebateGrant = sequelize.define(
     "RebateGrant",
@@ -66,11 +68,7 @@ module.exports = (sequelize, DataTypes) => {
         allowNull: true,
         defaultValue: null,
       },
-      bank_account_id: {
-        type: DataTypes.INTEGER,
-        allowNull: true,
-        defaultValue: null,
-      },
+      bank_account_id: bankAccountIdField(DataTypes, { defaultValue: null }),
       cheque_no: {
         type: DataTypes.STRING(50),
         allowNull: true,

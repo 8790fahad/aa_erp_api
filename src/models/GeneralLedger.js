@@ -1,5 +1,7 @@
 "use strict";
 
+const { bankAccountIdField } = require("../utils/bankAccountId");
+
 /**
  * General ledger posting model (`general_ledger`).
  *
@@ -64,10 +66,7 @@ module.exports = (sequelize, DataTypes) => {
         type: DataTypes.STRING(50),
         allowNull: true,
       },
-      bank_account_id: {
-        type: DataTypes.INTEGER,
-        allowNull: true,
-      },
+      bank_account_id: bankAccountIdField(DataTypes),
       cheque_no: {
         type: DataTypes.STRING(20),
         allowNull: true,

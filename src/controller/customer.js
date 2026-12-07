@@ -3,6 +3,7 @@ import { getAndUpdateNumber } from "../services/numberGen";
 const db = require("../models");
 const { Op } = require("sequelize");
 const { parseAmount } = require("../utils/parseAmount");
+const { toBankAccountId } = require("../utils/bankAccountId");
 const {
   validatePostingDate,
   normalizePostingDate,
@@ -2917,7 +2918,9 @@ export const createDeposit = async (req, res) => {
         .json({ error: `Cash/Bank account not found: ${codeData.head}` });
 
     const customerEntryBankAccountId =
-      bankAccount?.id || accountHead?.head || codeData?.head || "";
+      toBankAccountId(bankAccount?.id) ??
+      toBankAccountId(accountHead?.head) ??
+      toBankAccountId(codeData?.head);
 
     // 5. Determine receivable & deposit accounts
     const receivableCodeToUse = receivable_code || customer.receivable_code;
@@ -3477,7 +3480,8 @@ exports.reverseCustomerDeposit = async (req, res) => {
           mode_of_payment: mode,
           type: "deposit",
           receiptNo: referenceNumber,
-          bank_account_id: bankAccountId || codeData.head || "",
+          bank_account_id:
+            toBankAccountId(bankAccountId) ?? toBankAccountId(codeData.head),
           created_by: userId,
           created_at: new Date(),
         },
@@ -3797,7 +3801,8 @@ exports.updateReverseCustomerDeposit = async (req, res) => {
           mode_of_payment: mode,
           type: "deposit",
           receiptNo,
-          bank_account_id: bankAccountId || codeData.head || "",
+          bank_account_id:
+            toBankAccountId(bankAccountId) ?? toBankAccountId(codeData.head),
           created_by: createdBy,
           created_at: transactionDate,
         },
@@ -4175,7 +4180,9 @@ exports.updateReceivedPayment = async (req, res) => {
             mode_of_payment: split.mode,
             type: "deposit",
             receiptNo,
-            bank_account_id: split.bankId || split.account.code,
+            bank_account_id:
+              toBankAccountId(split.bankId) ??
+              toBankAccountId(split.account.code),
             created_by: createdBy,
             created_at: transactionDate,
           },
@@ -4772,7 +4779,9 @@ export const createCustomerAdvancePayment = async (req, res) => {
               mode_of_payment: split.mode,
               type: "deposit",
               receiptNo: referenceNumber,
-              bank_account_id: split.bankId || split.account.code,
+              bank_account_id:
+              toBankAccountId(split.bankId) ??
+              toBankAccountId(split.account.code),
               created_by: userId,
               created_at: new Date(),
             },
@@ -7242,7 +7251,7 @@ exports.applyCustomerAdvanceToInvoices = async (req, res) => {
             link_id: invoice_ref,
             type: "deposit",
             receiptNo: referenceNumber,
-            bank_account_id: "",
+            bank_account_id: null,
             created_by: userId,
             created_at: new Date(),
           },
