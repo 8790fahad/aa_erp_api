@@ -56,7 +56,7 @@ TRUNCATE legacy transaction_data_items (5 rows)
 DELETE other businesses → 14
 
 === VERIFY ===
-businesses left: 1 → YAMMUSA GLOBAL FARMS & AGRO ALLIED SERVICES
+businesses left: 1 → AA ERPLLIED SERVICES
 general_ledger keep/other: 23/0
 customers keep/other: 366/0
 users keep/other+null: 14/0

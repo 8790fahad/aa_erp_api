@@ -357,12 +357,12 @@ BEGIN
             SET
                 memo_id = in_memo_id,
                 amount = IFNULL(amount,0) + IFNULL(in_amount,0)
-            WHERE pr_no = (CONVERT(in_pr_no USING utf8mb4) COLLATE utf8mb4_general_ci)
-              AND facilityId = (CONVERT(in_facilityId USING utf8mb4) COLLATE utf8mb4_general_ci);
+            WHERE pr_no = in_pr_no
+              AND facilityId = in_facilityId;
 
         SELECT * FROM memo
-         WHERE memo_id = (CONVERT(in_memo_id USING utf8mb4) COLLATE utf8mb4_general_ci)
-           AND facilityId = (CONVERT(in_facilityId USING utf8mb4) COLLATE utf8mb4_general_ci);
+         WHERE memo_id = in_memo_id
+           AND facilityId = in_facilityId;
 
     ELSEIF in_query_type = 'update_insert' THEN
         INSERT INTO memo (
@@ -432,8 +432,8 @@ BEGIN
             reference_number = in_reference_number,
             pr_no = in_pr_no,
             status = IFNULL(status, 'pending')
-        WHERE memo_id = (CONVERT(in_memo_id USING utf8mb4) COLLATE utf8mb4_general_ci)
-          AND facilityId = (CONVERT(in_facilityId USING utf8mb4) COLLATE utf8mb4_general_ci);
+        WHERE memo_id = in_memo_id
+          AND facilityId = in_facilityId;
 
     -- Add SELECT statement for consistent response
     SELECT * FROM memo WHERE memo_id = in_memo_id;
@@ -509,8 +509,8 @@ BEGIN
             WHERE pr_no = in_pr_no;
 
         SELECT * FROM memo
-         WHERE memo_id = (CONVERT(in_memo_id USING utf8mb4) COLLATE utf8mb4_general_ci)
-           AND facilityId = (CONVERT(in_facilityId USING utf8mb4) COLLATE utf8mb4_general_ci);
+         WHERE memo_id = in_memo_id
+           AND facilityId = in_facilityId;
 
     ELSEIF in_query_type = 'update_insert' THEN
         INSERT INTO memo (
@@ -841,13 +841,13 @@ BEGIN
 
     ELSEIF in_query_type = 'select' THEN
         SELECT * FROM item_list
-         WHERE memo_id = (CONVERT(in_memo_id USING utf8mb4) COLLATE utf8mb4_general_ci)
-           AND facilityId = (CONVERT(in_facilityId USING utf8mb4) COLLATE utf8mb4_general_ci);
+         WHERE memo_id = in_memo_id
+           AND facilityId = in_facilityId;
 
     ELSEIF in_query_type = 'new_select' THEN
         SELECT * FROM item_list
-         WHERE memo_id = (CONVERT(in_memo_id USING utf8mb4) COLLATE utf8mb4_general_ci)
-           AND facilityId = (CONVERT(in_facilityId USING utf8mb4) COLLATE utf8mb4_general_ci);
+         WHERE memo_id = in_memo_id
+           AND facilityId = in_facilityId;
 
     END IF;
 END$$
