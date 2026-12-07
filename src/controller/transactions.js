@@ -7308,21 +7308,19 @@ exports.getSalesLineReport = async (req, res) => {
       `(
         se.type IN (${salesTypes})
         OR se.destination = 'sold'
-        OR LOWER(TRIM(se.source)) = 'for sales'
+        OR se.source = 'for sales'
       )`,
       "se.reference_number IS NOT NULL",
       "TRIM(se.reference_number) != ''",
     ];
 
     if (fromDate && String(fromDate).trim()) {
-      whereParts.push(
-        "COALESCE(i.transaction_date, se.createdAt, se.receive_date) >= :fromDate",
-      );
+      whereParts.push("i.transaction_date >= :fromDate");
       replacements.fromDate = String(fromDate).trim();
     }
     if (toDate && String(toDate).trim()) {
       whereParts.push(
-        "COALESCE(i.transaction_date, se.createdAt, se.receive_date) < DATE_ADD(:toDate, INTERVAL 1 DAY)",
+        "i.transaction_date < DATE_ADD(:toDate, INTERVAL 1 DAY)",
       );
       replacements.toDate = String(toDate).trim();
     }
@@ -7337,7 +7335,9 @@ exports.getSalesLineReport = async (req, res) => {
 
     if (branchIdList.length > 0) {
       replacements.branchIds = branchIdList;
-      whereParts.push("COALESCE(se.branchId, i.branchId, 0) IN (:branchIds)");
+      whereParts.push(
+        "(se.branchId IN (:branchIds) OR i.branchId IN (:branchIds))",
+      );
     } else {
       const userBranches = await db.sequelize.query(
         `SELECT branch_id
@@ -7352,7 +7352,7 @@ exports.getSalesLineReport = async (req, res) => {
       if (userBranches.length > 0) {
         replacements.branchIds = userBranches.map((r) => r.branch_id);
         whereParts.push(
-          "(COALESCE(se.branchId, i.branchId, 0) IN (:branchIds) OR COALESCE(se.branchId, i.branchId) IS NULL)",
+          "(se.branchId IN (:branchIds) OR i.branchId IN (:branchIds) OR (se.branchId IS NULL AND i.branchId IS NULL))",
         );
       }
     }
@@ -7409,7 +7409,7 @@ exports.getSalesLineReport = async (req, res) => {
     const lineAmountSql = `se.qty_out * COALESCE(NULLIF(se.selling_price, 0), se.cost_price, 0)`;
 
     const invoiceJoinSql = `
-      LEFT JOIN invoices i
+      ${replacements.fromDate || replacements.toDate ? "INNER" : "LEFT"} JOIN invoices i
         ON ${sqlEq("i.facility_id", "se.facilityId")}
        AND i.type = 'sales'
        AND ${sqlEq("i.invoice_ref", "se.reference_number")}
@@ -7482,7 +7482,7 @@ exports.getSalesLineReport = async (req, res) => {
                  WHERE ${whereSql}
                ) sales ON ${sqlEq("sales.ref", "ce.receiptNo")}
                WHERE ${sqlCol("ce.facilityId")} = ${sqlCol(":facilityId")}
-                 AND LOWER(TRIM(ce.type)) = 'tax'`
+                 AND ce.type = 'tax'`
             : `SELECT COALESCE(SUM(ce.cost), 0) AS vat_total
                FROM customer_entries ce
                INNER JOIN invoices i
@@ -7490,7 +7490,7 @@ exports.getSalesLineReport = async (req, res) => {
                 AND i.type = 'sales'
                 AND ${sqlEq("i.invoice_ref", "ce.receiptNo")}
                WHERE ${sqlCol("ce.facilityId")} = ${sqlCol(":facilityId")}
-                 AND LOWER(TRIM(ce.type)) = 'tax'
+                 AND ce.type = 'tax'
                  ${
                    replacements.fromDate
                      ? "AND i.transaction_date >= :fromDate"
@@ -7585,7 +7585,7 @@ exports.getSalesLineReport = async (req, res) => {
                WHEN ce.customerNo IS NOT NULL AND TRIM(ce.customerNo) != ''
                THEN ce.customerNo
              END) AS customer_no,
-             COALESCE(SUM(CASE WHEN LOWER(TRIM(ce.type)) = 'tax' THEN ce.cost ELSE 0 END), 0) AS vat_amount,
+             COALESCE(SUM(CASE WHEN ce.type = 'tax' THEN ce.cost ELSE 0 END), 0) AS vat_amount,
              COALESCE(MAX(NULLIF(ce.mode_of_payment, '')), '') AS mode_of_payment
            FROM customer_entries ce
            WHERE ${sqlCol("ce.facilityId")} = ${sqlCol(":facilityId")}
@@ -7979,20 +7979,18 @@ exports.getInputVatReport = async (req, res) => {
 
     const whereParts = [
       `${sqlCol("se.facilityId")} = ${sqlCol(":facilityId")}`,
-      "LOWER(TRIM(COALESCE(se.type, ''))) IN ('purchase', 'service')",
+      "se.type IN ('purchase', 'service')",
       "se.receiptNo IS NOT NULL",
       "TRIM(se.receiptNo) != ''",
     ];
 
     if (fromDate && String(fromDate).trim()) {
-      whereParts.push(
-        "COALESCE(i.transaction_date, se.transaction_date, se.created_at) >= :fromDate",
-      );
+      whereParts.push("i.transaction_date >= :fromDate");
       replacements.fromDate = String(fromDate).trim();
     }
     if (toDate && String(toDate).trim()) {
       whereParts.push(
-        "COALESCE(i.transaction_date, se.transaction_date, se.created_at) < DATE_ADD(:toDate, INTERVAL 1 DAY)",
+        "i.transaction_date < DATE_ADD(:toDate, INTERVAL 1 DAY)",
       );
       replacements.toDate = String(toDate).trim();
     }
@@ -8012,10 +8010,10 @@ exports.getInputVatReport = async (req, res) => {
     const whereSql = whereParts.join(" AND ");
 
     const invoiceJoinSql = `
-      LEFT JOIN invoices i
+      ${replacements.fromDate || replacements.toDate ? "INNER" : "LEFT"} JOIN invoices i
         ON ${sqlEq("i.facility_id", "se.facilityId")}
        AND ${sqlEq("i.invoice_ref", "se.receiptNo")}
-       AND LOWER(TRIM(COALESCE(i.type, ''))) IN ('purchase', 'expenses')
+       AND i.type IN ('purchase', 'expenses')
     `;
     const supplierJoinSql = `
       LEFT JOIN suppliersinfo s
@@ -8026,45 +8024,7 @@ exports.getInputVatReport = async (req, res) => {
       FROM supplier_entries se
       ${invoiceJoinSql}
       ${supplierJoinSql}
-      LEFT JOIN (
-        SELECT
-          receiptNo,
-          facilityId,
-          COALESCE(SUM(CASE WHEN LOWER(TRIM(COALESCE(type, ''))) = 'tax' THEN cost ELSE 0 END), 0) AS tax_total,
-          COALESCE(SUM(CASE
-            WHEN LOWER(TRIM(COALESCE(type, ''))) IN ('purchase', 'service') THEN
-              CASE
-                WHEN COALESCE(qty_in, 0) > 0 THEN qty_in * COALESCE(cost, 0)
-                ELSE COALESCE(cost, 0)
-              END
-            ELSE 0
-          END), 0) AS goods_total
-        FROM supplier_entries
-        WHERE ${sqlCol("facilityId")} = ${sqlCol(":facilityId")}
-          AND receiptNo IS NOT NULL
-          AND TRIM(receiptNo) != ''
-          ${
-            replacements.fromDate
-              ? "AND COALESCE(transaction_date, created_at) >= :fromDate"
-              : ""
-          }
-          ${
-            replacements.toDate
-              ? "AND COALESCE(transaction_date, created_at) < DATE_ADD(:toDate, INTERVAL 1 DAY)"
-              : ""
-          }
-        GROUP BY receiptNo, facilityId
-      ) inv_agg
-        ON ${sqlEq("inv_agg.receiptNo", "se.receiptNo")}
-       AND ${sqlEq("inv_agg.facilityId", "se.facilityId")}
     `;
-
-    const vatSql = `CASE
-      WHEN COALESCE(se.vat_amount, 0) > 0.0001 THEN COALESCE(se.vat_amount, 0)
-      WHEN COALESCE(inv_agg.goods_total, 0) > 0.0001
-        THEN COALESCE(inv_agg.tax_total, 0) * ((${lineTotalSql}) / inv_agg.goods_total)
-      ELSE 0
-    END`;
 
     const countFromSql = `
       FROM supplier_entries se
@@ -8073,15 +8033,62 @@ exports.getInputVatReport = async (req, res) => {
     `;
 
     let totalCount = 0;
+    let periodSummary = {
+      line_count: 0,
+      invoice_count: 0,
+      line_total: 0,
+      vat_total: 0,
+      total_incl_vat: 0,
+    };
     if (!skipCount) {
-      const countRows = await db.sequelize.query(
-        `SELECT COUNT(*) AS total ${countFromSql} WHERE ${whereSql}`,
-        {
-          replacements,
-          type: db.sequelize.QueryTypes.SELECT,
-        },
-      );
+      const [countRows, vatRows] = await Promise.all([
+        db.sequelize.query(
+          `SELECT
+             COUNT(*) AS total,
+             COUNT(DISTINCT se.receiptNo) AS invoice_count,
+             COALESCE(SUM(${lineTotalSql}), 0) AS line_total
+           ${countFromSql}
+           WHERE ${whereSql}`,
+          {
+            replacements,
+            type: db.sequelize.QueryTypes.SELECT,
+          },
+        ),
+        db.sequelize.query(
+          `SELECT COALESCE(SUM(se.cost), 0) AS vat_total
+           FROM supplier_entries se
+           INNER JOIN invoices i
+             ON ${sqlEq("i.facility_id", "se.facilityId")}
+            AND ${sqlEq("i.invoice_ref", "se.receiptNo")}
+            AND i.type IN ('purchase', 'expenses')
+           WHERE ${sqlCol("se.facilityId")} = ${sqlCol(":facilityId")}
+             AND se.type = 'tax'
+             ${
+               replacements.fromDate
+                 ? "AND i.transaction_date >= :fromDate"
+                 : ""
+             }
+             ${
+               replacements.toDate
+                 ? "AND i.transaction_date < DATE_ADD(:toDate, INTERVAL 1 DAY)"
+                 : ""
+             }`,
+          {
+            replacements,
+            type: db.sequelize.QueryTypes.SELECT,
+          },
+        ),
+      ]);
       totalCount = parseInt(countRows[0]?.total || 0, 10);
+      const periodLineTotal = parseFloat(countRows[0]?.line_total || 0) || 0;
+      const periodVatTotal = parseFloat(vatRows[0]?.vat_total || 0) || 0;
+      periodSummary = {
+        line_count: totalCount,
+        invoice_count: parseInt(countRows[0]?.invoice_count || 0, 10),
+        line_total: periodLineTotal,
+        vat_total: periodVatTotal,
+        total_incl_vat: periodLineTotal + periodVatTotal,
+      };
     }
 
     const rows = await db.sequelize.query(
@@ -8095,14 +8102,14 @@ exports.getInputVatReport = async (req, res) => {
          CASE WHEN COALESCE(se.qty_in, 0) > 0 THEN se.qty_in ELSE 1 END AS qty,
          COALESCE(se.cost, 0) AS unit_price,
          ${lineTotalSql} AS line_total,
-         ${vatSql} AS vat_amount,
+         COALESCE(se.vat_amount, 0) AS line_vat_amount,
          COALESCE(se.mode_of_payment, '') AS mode_of_payment,
          COALESCE(i.type, 'purchase') AS bill_type,
          se.entry_id
        ${fromSql}
        WHERE ${whereSql}
        ORDER BY
-         COALESCE(i.transaction_date, se.transaction_date, se.created_at) DESC,
+         i.transaction_date DESC,
          se.receiptNo DESC,
          se.entry_id ASC
        LIMIT :limit OFFSET :offset`,
@@ -8112,9 +8119,54 @@ exports.getInputVatReport = async (req, res) => {
       },
     );
 
+    const pageRefs = [
+      ...new Set(
+        rows.map((row) => String(row.invoice_no || "").trim()).filter(Boolean),
+      ),
+    ];
+    const invoiceVat = new Map();
+    const invoiceGoods = new Map();
+    if (pageRefs.length) {
+      const aggRows = await db.sequelize.query(
+        `SELECT
+           receiptNo AS invoice_no,
+           COALESCE(SUM(CASE WHEN type = 'tax' THEN cost ELSE 0 END), 0) AS tax_total,
+           COALESCE(SUM(CASE
+             WHEN type IN ('purchase', 'service') THEN
+               CASE
+                 WHEN COALESCE(qty_in, 0) > 0 THEN qty_in * COALESCE(cost, 0)
+                 ELSE COALESCE(cost, 0)
+               END
+             ELSE 0
+           END), 0) AS goods_total
+         FROM supplier_entries
+         WHERE ${sqlCol("facilityId")} = ${sqlCol(":facilityId")}
+           AND receiptNo IN (:pageRefs)
+         GROUP BY receiptNo`,
+        {
+          replacements: { facilityId, pageRefs },
+          type: db.sequelize.QueryTypes.SELECT,
+        },
+      );
+      for (const row of aggRows || []) {
+        const ref = String(row.invoice_no || "");
+        invoiceVat.set(ref, parseFloat(row.tax_total || 0) || 0);
+        invoiceGoods.set(ref, parseFloat(row.goods_total || 0) || 0);
+      }
+    }
+
     const results = rows.map((row) => {
+      const ref = String(row.invoice_no || "").trim();
       const lineTotal = parseFloat(row.line_total || 0) || 0;
-      const vatAmount = parseFloat(row.vat_amount || 0) || 0;
+      const lineVat = parseFloat(row.line_vat_amount || 0) || 0;
+      const goodsTotal = invoiceGoods.get(ref) || 0;
+      const invoiceVatAmount = invoiceVat.get(ref) || 0;
+      const vatAmount =
+        lineVat > 0.0001
+          ? lineVat
+          : goodsTotal > 0.0001
+            ? invoiceVatAmount * (lineTotal / goodsTotal)
+            : 0;
       return {
         invoice_no: row.invoice_no,
         invoice_date: row.invoice_date,
@@ -8158,6 +8210,7 @@ exports.getInputVatReport = async (req, res) => {
         vat_amount: vatSum,
         total_incl_vat: lineTotalSum + vatSum,
       },
+      periodSummary,
       userId: String(userId),
       source: "supplier_entries",
     });
