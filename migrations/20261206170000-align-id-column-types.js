@@ -36,10 +36,21 @@ module.exports = {
       if (!col) continue;
       if (!/varchar|char|text/i.test(col.COLUMN_TYPE)) continue;
 
+      // Empty strings cannot become NULL until the column allows it
+      // (customer_entries.bank_account_id is NOT NULL on production).
+      if (String(col.IS_NULLABLE).toUpperCase() === "NO") {
+        await queryInterface.sequelize.query(
+          `ALTER TABLE \`${table}\`
+           MODIFY bank_account_id ${col.COLUMN_TYPE} NULL`,
+        );
+      }
+
       await queryInterface.sequelize.query(
         `UPDATE \`${table}\`
          SET bank_account_id = NULL
-         WHERE bank_account_id = ''`,
+         WHERE bank_account_id IS NULL
+            OR TRIM(bank_account_id) = ''
+            OR TRIM(bank_account_id) NOT REGEXP '^[0-9]+$'`,
       );
       await queryInterface.sequelize.query(
         `ALTER TABLE \`${table}\`
