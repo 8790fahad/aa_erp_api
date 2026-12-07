@@ -7140,8 +7140,56 @@ exports.applyCustomerAdvanceToInvoices = async (req, res) => {
       const settled = [];
 
       for (const { invoice_ref, amount } of cleaned) {
-        let leftover = amount;
+        const invOwner = await Invoice.findOne({
+          where: {
+            facility_id: facilityId,
+            invoice_ref,
+            type: "sales",
+            ref_number: customer_no,
+          },
+          attributes: ["invoice_id", "invoice_ref", "amount"],
+          transaction: t,
+          lock: t.LOCK.UPDATE,
+        });
+        if (!invOwner) {
+          throw new Error(
+            `Invoice ${invoice_ref} was not found for this customer`,
+          );
+        }
+
+        const arRows = await db.sequelize.query(
+          `SELECT
+             CASE
+               WHEN ABS(SUM(CASE WHEN LOWER(type) IN ('receivable','recevable') THEN dr - cr ELSE 0 END)) < 0.05
+               THEN 0
+               ELSE GREATEST(
+                 SUM(CASE WHEN LOWER(type) IN ('receivable','recevable') THEN dr - cr ELSE 0 END),
+                 0
+               )
+             END AS ar_outstanding
+           FROM general_ledger
+           WHERE facility_id = :facilityId
+             AND reference_number = :invoiceRef
+             AND LOWER(type) IN ('receivable','recevable')`,
+          {
+            replacements: { facilityId, invoiceRef: invoice_ref },
+            type: db.Sequelize.QueryTypes.SELECT,
+            transaction: t,
+          },
+        );
+        const arOutstanding = Math.max(
+          0,
+          parseFloat(arRows[0]?.ar_outstanding || 0) || 0,
+        );
+        if (arOutstanding <= 0.05) {
+          throw new Error(
+            `No outstanding balance to apply deposit on ${invoice_ref}`,
+          );
+        }
+
+        let leftover = arOutstanding;
         let wf = null;
+        let advanceActiveSale = false;
         if (db.SaleWorkflow) {
           wf = await db.SaleWorkflow.findOne({
             where: {
@@ -7153,32 +7201,36 @@ exports.applyCustomerAdvanceToInvoices = async (req, res) => {
           });
           if (wf) {
             const wfStatus = String(wf.status || "").toLowerCase();
-            const { depositSkippedBeforeLedger } = require("./saleWorkflow");
-            const depositStillOpen = depositSkippedBeforeLedger(wf);
-            if (
-              !depositStillOpen &&
-              [
-                "payment_confirmed",
-                "credit_approved",
-                "invoice_separation",
-                "final_invoice",
-                "warehouse_picking",
-                "dual_signature",
-                "goods_released",
-                "completed",
-                "cancelled",
-                "reversed",
-              ].includes(wfStatus)
-            ) {
+            if (["cancelled", "reversed"].includes(wfStatus)) {
               throw new Error("This invoice is already processed.");
             }
+            const { depositSkippedBeforeLedger } = require("./saleWorkflow");
+            const depositStillOpen = depositSkippedBeforeLedger(wf);
+            const postPaymentStatuses = [
+              "payment_confirmed",
+              "credit_approved",
+              "invoice_separation",
+              "final_invoice",
+              "warehouse_picking",
+              "dual_signature",
+              "goods_released",
+              "completed",
+            ];
+            // Active sale (still collecting): use workflow leftover.
+            // Already completed/separated with open A/R: allow settle from deposit.
             if (depositStillOpen) {
+              advanceActiveSale = true;
               wf.status = "awaiting_payment";
+              leftover = Math.min(arOutstanding, leftoverAfterCollections(wf));
+            } else if (!postPaymentStatuses.includes(wfStatus)) {
+              advanceActiveSale = true;
+              leftover = Math.min(arOutstanding, leftoverAfterCollections(wf));
+            } else {
+              leftover = arOutstanding;
             }
-            leftover = leftoverAfterCollections(wf);
           }
         }
-        if (wf) {
+        if (wf && advanceActiveSale) {
           const { flushPendingSaleLedger } = require("./saleWorkflow");
           await flushPendingSaleLedger(wf, t);
         }
@@ -7261,7 +7313,8 @@ exports.applyCustomerAdvanceToInvoices = async (req, res) => {
         remainingPool -= applyAmt;
         settled.push({ invoice_ref, amount: applyAmt });
 
-        // Move sale workflow after deposit application
+        // Move sale workflow only for in-progress sales.
+        // Completed invoices with open A/R just get a history note.
         if (wf) {
             const history = normalizeWorkflowHistory(wf.history);
             const remaining = Number((leftover - applyAmt).toFixed(2));
@@ -7273,60 +7326,66 @@ exports.applyCustomerAdvanceToInvoices = async (req, res) => {
               deposit_application: { amount: applyAmt },
             });
 
-            if (remaining <= 0.05) {
-              wf.status = "invoice_separation";
-              wf.amount = 0;
-              history.push({
-                status: "invoice_separation",
-                at: new Date().toISOString(),
-                by: userId,
-                note: "Last payment (deposit) — ready for Invoice Separation",
-              });
-            } else {
-              const modes = paymentModesFromHistory(history);
-              const nextType = remainderTypeAfterDeposit(modes);
-              wf.amount = remaining;
-              if (nextType === "credit") {
-                wf.status = "awaiting_credit_approval";
-                wf.payment_type = "credit";
+            if (advanceActiveSale) {
+              if (remaining <= 0.05) {
+                wf.status = "invoice_separation";
+                wf.amount = 0;
                 history.push({
-                  status: "awaiting_credit_approval",
+                  status: "invoice_separation",
                   at: new Date().toISOString(),
                   by: userId,
-                  note: `Deposit partial — ₦${remaining.toFixed(2)} remainder awaits Credit Approval before Separation`,
-                  payment_modes: modes,
+                  note: "Last payment (deposit) — ready for Invoice Separation",
                 });
               } else {
-                wf.status = "awaiting_cashier_confirm";
-                wf.payment_type = nextType;
-                history.push({
-                  status: "awaiting_cashier_confirm",
-                  at: new Date().toISOString(),
-                  by: userId,
-                  note: `Deposit partial — ₦${remaining.toFixed(2)} remainder to collect as ${nextType}`,
-                  payment_modes: modes,
-                });
+                const modes = paymentModesFromHistory(history);
+                const nextType = remainderTypeAfterDeposit(modes);
+                wf.amount = remaining;
+                if (nextType === "credit") {
+                  wf.status = "awaiting_credit_approval";
+                  wf.payment_type = "credit";
+                  history.push({
+                    status: "awaiting_credit_approval",
+                    at: new Date().toISOString(),
+                    by: userId,
+                    note: `Deposit partial — ₦${remaining.toFixed(2)} remainder awaits Credit Approval before Separation`,
+                    payment_modes: modes,
+                  });
+                } else {
+                  wf.status = "awaiting_cashier_confirm";
+                  wf.payment_type = nextType;
+                  history.push({
+                    status: "awaiting_cashier_confirm",
+                    at: new Date().toISOString(),
+                    by: userId,
+                    note: `Deposit partial — ₦${remaining.toFixed(2)} remainder to collect as ${nextType}`,
+                    payment_modes: modes,
+                  });
+                }
               }
             }
+
             wf.history = history;
             if (typeof wf.changed === "function") wf.changed("history", true);
             wf.updated_by = userId;
-            const [wfAffected] = await db.SaleWorkflow.update(
-              {
-                status: wf.status,
-                amount: wf.amount,
-                payment_type: wf.payment_type,
-                history: wf.history,
-                updated_by: wf.updated_by,
+            const updatePayload = advanceActiveSale
+              ? {
+                  status: wf.status,
+                  amount: wf.amount,
+                  payment_type: wf.payment_type,
+                  history: wf.history,
+                  updated_by: wf.updated_by,
+                }
+              : {
+                  history: wf.history,
+                  updated_by: wf.updated_by,
+                };
+            const [wfAffected] = await db.SaleWorkflow.update(updatePayload, {
+              where: {
+                facility_id: facilityId,
+                sale_code: invoice_ref,
               },
-              {
-                where: {
-                  facility_id: facilityId,
-                  sale_code: invoice_ref,
-                },
-                transaction: t,
-              },
-            );
+              transaction: t,
+            });
             if (!wfAffected) {
               throw new Error(
                 `Invoice mismatch — deposit was not applied to ${invoice_ref}`,

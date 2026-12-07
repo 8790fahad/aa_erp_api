@@ -1,6 +1,6 @@
 "use strict";
 
-const { bankAccountIdField } = require("../utils/bankAccountId");
+const { bankAccountIdField, attachBankAccountIdHooks } = require("../utils/bankAccountId");
 
 module.exports = (sequelize, DataTypes) => {
   const RebateGrant = sequelize.define(
@@ -94,5 +94,6 @@ module.exports = (sequelize, DataTypes) => {
     },
   );
 
+  attachBankAccountIdHooks(RebateGrant);
   return RebateGrant;
 };

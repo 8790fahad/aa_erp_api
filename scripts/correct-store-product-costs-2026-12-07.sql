@@ -99,8 +99,31 @@ SET se.cost_price = 13000
 WHERE se.facilityId = '094c6e1e-dd07-48c4-a344-6e9d58cd7861'
   AND se.product_id = 'PROD-00384'
   AND se.qty_in > 0
+  AND se.type <> 'sales'
   AND br.branch_name = 'KWANAR DANJA STORE'
   AND ABS(se.cost_price - 13000) > 0.5;
+
+-- 14 Kwanar Danja / IRS DUSA 1 (15,400 on hand) → 15,000
+UPDATE store_entries se
+INNER JOIN branches br ON br.id = se.branchId AND br.facilityId = se.facilityId
+SET se.cost_price = 15000
+WHERE se.facilityId = '094c6e1e-dd07-48c4-a344-6e9d58cd7861'
+  AND se.product_id = 'PROD-00381'
+  AND se.qty_in > 0
+  AND se.type <> 'sales'
+  AND br.branch_name = 'KWANAR DANJA STORE'
+  AND ABS(se.cost_price - 15000) > 0.5;
+
+-- Shateemah / Crown Pasta Slim → 12,550
+UPDATE store_entries se
+INNER JOIN branches br ON br.id = se.branchId AND br.facilityId = se.facilityId
+SET se.cost_price = 12550
+WHERE se.facilityId = '094c6e1e-dd07-48c4-a344-6e9d58cd7861'
+  AND se.product_id = 'P013'
+  AND se.qty_in > 0
+  AND se.type <> 'sales'
+  AND br.branch_name = 'SHATTEEMAH STORE'
+  AND ABS(se.cost_price - 12550) > 0.5;
 
 -- Product cards (default cost) were holding the blended averages
 UPDATE products SET cost_price = 57000
@@ -119,5 +142,9 @@ UPDATE products SET cost_price = 11000
 WHERE facility_id = '094c6e1e-dd07-48c4-a344-6e9d58cd7861' AND sku = 'P003';
 UPDATE products SET cost_price = 13000
 WHERE facility_id = '094c6e1e-dd07-48c4-a344-6e9d58cd7861' AND sku = 'PROD-00384';
+UPDATE products SET cost_price = 15000
+WHERE facility_id = '094c6e1e-dd07-48c4-a344-6e9d58cd7861' AND sku = 'PROD-00381';
+UPDATE products SET cost_price = 12550
+WHERE facility_id = '094c6e1e-dd07-48c4-a344-6e9d58cd7861' AND sku = 'P013';
 
 COMMIT;

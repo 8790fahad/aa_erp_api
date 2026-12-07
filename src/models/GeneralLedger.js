@@ -1,6 +1,6 @@
 "use strict";
 
-const { bankAccountIdField } = require("../utils/bankAccountId");
+const { bankAccountIdField, attachBankAccountIdHooks } = require("../utils/bankAccountId");
 
 /**
  * General ledger posting model (`general_ledger`).

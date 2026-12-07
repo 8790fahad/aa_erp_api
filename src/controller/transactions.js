@@ -20,6 +20,12 @@ const { balanceLedgerEntries } = require("../utils/ledgerBalance");
 
 const { sqlEq, sqlCol } = require("../utils/sqlCollate");
 const { toBankAccountId } = require("../utils/bankAccountId");
+const {
+  SALES_INVOICE_GL_SETTLEMENT_SUBQUERY,
+  SALES_INVOICE_AMOUNT_DUE_SQL,
+  SALES_INVOICE_TOTAL_PAID_SQL,
+  SALES_INVOICE_STATUS_SQL,
+} = require("../services/salesInvoiceSettlement");
 
 async function resolveSaleExpiry() {
   return resolveStockOutExpiry();
@@ -5509,8 +5515,19 @@ exports.createSale = async (req, res) => {
     // separate CR; A/R must include it or the ledger will not balance.
     const clientTotal = Number(total_amount);
     if (Number.isFinite(clientTotal) && clientTotal > 0) {
-      netAmount = clientTotal;
-      arDebitAmount = clientTotal;
+      const computedNet = Number(Number(netAmount).toFixed(2));
+      // UI Total NGN can differ from line VAT/discount by more than kobo.
+      // Forcing A/R to that figure left DR 7,017,001 vs CR 7,016,873.96.
+      if (Math.abs(clientTotal - computedNet) <= 2) {
+        netAmount = clientTotal;
+        arDebitAmount = clientTotal;
+      } else {
+        netAmount = computedNet;
+        arDebitAmount = computedNet;
+        console.warn(
+          `createSale: invoice total ${clientTotal.toFixed(2)} differs from ledger net ${computedNet.toFixed(2)}; posting computed net so the journal balances.`,
+        );
+      }
     }
 
     if (exclusiveVatToPost > 0.004) {
@@ -6720,8 +6737,21 @@ exports.getAllTransactionsData = async (req, res) => {
       fromDate,
       toDate,
       createdBy,
+      paymentStatus,
     } = req.query;
     const { Op } = db.Sequelize;
+    const paymentStatusFilter = String(paymentStatus || "")
+      .trim()
+      .toLowerCase()
+      .replace(/\s+/g, "_");
+    const paymentStatusWanted = [
+      "paid",
+      "unpaid",
+      "partially_paid",
+      "outstanding",
+    ].includes(paymentStatusFilter)
+      ? paymentStatusFilter
+      : null;
 
     if (!facilityId) {
       return res.status(400).json({
@@ -6893,16 +6923,102 @@ exports.getAllTransactionsData = async (req, res) => {
     // Fetch from invoices table with proper error handling (count first for pagination)
     let invoices = [];
     let totalCount = 0;
+    let settlementByRef = {};
     try {
-      const { count, rows } = await db.Invoice.findAndCountAll({
-        where: finalWhere,
-        order: [["created_at", "DESC"]],
-        raw: true,
-        limit: limitNum,
-        offset,
-      });
-      totalCount = count;
-      invoices = rows;
+      if (salesOnlyList) {
+        const whereSql = [
+          "i.facility_id = :facilityId",
+          "i.type = 'sales'",
+          "i.invoice_ref REGEXP '^INV-[0-9]+$'",
+        ];
+        const replacements = { facilityId, limit: limitNum, offset };
+        if (fromDateStr) {
+          whereSql.push("DATE(i.transaction_date) >= DATE(:fromDate)");
+          replacements.fromDate = fromDateStr;
+        }
+        if (toDateStr) {
+          whereSql.push("DATE(i.transaction_date) <= DATE(:toDate)");
+          replacements.toDate = toDateStr;
+        }
+        if (hasBranchFilter) {
+          whereSql.push("i.branchId IN (:branchIds)");
+          replacements.branchIds = branchIdList;
+        }
+        if (createdByFilter) {
+          whereSql.push("i.created_by = :createdBy");
+          replacements.createdBy = createdByFilter;
+        }
+        if (search && String(search).trim()) {
+          whereSql.push(
+            `(i.invoice_ref LIKE :search OR i.description LIKE :search OR i.ref_number LIKE :search)`,
+          );
+          replacements.search = `%${String(search).trim()}%`;
+        }
+        if (paymentStatusWanted === "outstanding") {
+          whereSql.push(
+            `(${SALES_INVOICE_STATUS_SQL}) IN ('unpaid', 'partially_paid')`,
+          );
+        } else if (paymentStatusWanted) {
+          whereSql.push(`(${SALES_INVOICE_STATUS_SQL}) = :paymentStatus`);
+          replacements.paymentStatus = paymentStatusWanted;
+        }
+
+        const fromSql = `
+          FROM invoices i
+          LEFT JOIN (
+            ${SALES_INVOICE_GL_SETTLEMENT_SUBQUERY}
+          ) se_tot
+            ON se_tot.invoice_ref = i.invoice_ref
+           AND se_tot.facility_id = i.facility_id
+          WHERE ${whereSql.join(" AND ")}
+        `;
+
+        const countRows = await db.sequelize.query(
+          `SELECT COUNT(*) AS total ${fromSql}`,
+          {
+            replacements,
+            type: db.Sequelize.QueryTypes.SELECT,
+          },
+        );
+        totalCount = parseInt(countRows[0]?.total || 0, 10) || 0;
+
+        invoices = await db.sequelize.query(
+          `SELECT
+             i.*,
+             ${SALES_INVOICE_TOTAL_PAID_SQL} AS settlement_total_paid,
+             ${SALES_INVOICE_AMOUNT_DUE_SQL} AS settlement_amount_due,
+             ${SALES_INVOICE_STATUS_SQL} AS settlement_payment_status
+           ${fromSql}
+           ORDER BY i.created_at DESC
+           LIMIT :limit OFFSET :offset`,
+          {
+            replacements,
+            type: db.Sequelize.QueryTypes.SELECT,
+          },
+        );
+
+        for (const inv of invoices) {
+          const ref = String(inv.invoice_ref || "").trim();
+          if (!ref) continue;
+          settlementByRef[ref] = {
+            total_paid: parseFloat(inv.settlement_total_paid || 0) || 0,
+            amount_due: parseFloat(inv.settlement_amount_due || 0) || 0,
+            payment_status: String(
+              inv.settlement_payment_status || "unpaid",
+            ).toLowerCase(),
+          };
+        }
+      } else {
+        const { count, rows } = await db.Invoice.findAndCountAll({
+          where: finalWhere,
+          order: [["created_at", "DESC"]],
+          raw: true,
+          limit: limitNum,
+          offset,
+        });
+        totalCount = count;
+        invoices = rows;
+      }
       console.log(`Found ${invoices.length} invoices (total ${totalCount})`);
     } catch (queryError) {
       console.error("Error executing invoice query:", queryError);
@@ -7198,6 +7314,8 @@ exports.getAllTransactionsData = async (req, res) => {
       const wf = workflowBySaleCode[invoice.invoice_ref] || null;
       const warehouseNames =
         warehousesBySaleCode[invoice.invoice_ref] || [];
+      const settlement =
+        settlementByRef[String(invoice.invoice_ref || "").trim()] || null;
       return {
         id: invoice.invoice_id,
         invoice_id: invoice.invoice_id,
@@ -7215,6 +7333,9 @@ exports.getAllTransactionsData = async (req, res) => {
         description: invoice.description,
         amount: parseFloat(invoice.amount || 0),
         total: parseFloat(invoice.amount || 0),
+        total_paid: settlement?.total_paid ?? null,
+        amount_due: settlement?.amount_due ?? null,
+        payment_status: settlement?.payment_status || null,
         status: invoice.payment_method === "posted" ? "posted" : "pending",
         payment_method: invoice.payment_method,
         branchId: invoice.branchId || null,

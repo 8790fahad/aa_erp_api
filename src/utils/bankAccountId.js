@@ -22,6 +22,7 @@ function bankAccountIdField(DataTypes, extra = {}) {
   return {
     type: DataTypes.INTEGER,
     allowNull: true,
+    defaultValue: null,
     ...extra,
     set(value) {
       this.setDataValue("bank_account_id", toBankAccountId(value));
@@ -29,4 +30,40 @@ function bankAccountIdField(DataTypes, extra = {}) {
   };
 }
 
-module.exports = { toBankAccountId, bankAccountIdField };
+/** Sequelize can bind INTEGER null as ''. Drop the column from INSERT/UPDATE. */
+function sanitizeBankAccountIdInstance(instance) {
+  if (!instance || typeof instance.getDataValue !== "function") {
+    if (instance && Object.prototype.hasOwnProperty.call(instance, "bank_account_id")) {
+      instance.bank_account_id = toBankAccountId(instance.bank_account_id);
+    }
+    return;
+  }
+  const n = toBankAccountId(instance.getDataValue("bank_account_id"));
+  if (n == null) {
+    instance.setDataValue("bank_account_id", null);
+    if (instance.dataValues) delete instance.dataValues.bank_account_id;
+    if (typeof instance.changed === "function") {
+      instance.changed("bank_account_id", false);
+    }
+  } else {
+    instance.setDataValue("bank_account_id", n);
+  }
+}
+
+function attachBankAccountIdHooks(model) {
+  if (!model || typeof model.addHook !== "function") return model;
+  const bulk = (rows) => (rows || []).forEach(sanitizeBankAccountIdInstance);
+  model.addHook("beforeValidate", sanitizeBankAccountIdInstance);
+  model.addHook("beforeCreate", sanitizeBankAccountIdInstance);
+  model.addHook("beforeUpdate", sanitizeBankAccountIdInstance);
+  model.addHook("beforeBulkCreate", bulk);
+  model.addHook("beforeBulkUpdate", bulk);
+  return model;
+}
+
+module.exports = {
+  toBankAccountId,
+  bankAccountIdField,
+  attachBankAccountIdHooks,
+  sanitizeBankAccountIdInstance,
+};
