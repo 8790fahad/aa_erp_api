@@ -1,7 +1,10 @@
 const db = require("../models");
 const { Op } = require("sequelize");
 const moment = require("moment");
-const { getCustomerLedgerBalances } = require("../utils/customerLedgerBalances");
+const {
+  getCustomerLedgerBalances,
+  getCustomerLedgerBalancesMany,
+} = require("../utils/customerLedgerBalances");
 const {
   loadTillSpend,
   loadHandedToSafe,
@@ -473,6 +476,141 @@ async function flushPendingSaleLedger(row, transaction) {
   );
   if (typeof row.changed === "function") row.changed("history", true);
   return { posted: true, count: entries.length };
+}
+
+function nextDayYmd(ymd) {
+  return moment(ymd, "YYYY-MM-DD").add(1, "day").format("YYYY-MM-DD");
+}
+
+function sqlDayStart(ymd) {
+  return `${ymd} 00:00:00`;
+}
+
+function sqlDayEndExclusive(ymd) {
+  return `${nextDayYmd(ymd)} 00:00:00`;
+}
+
+/** Index-friendly "this calendar day" filter (avoids DATE(col)). */
+function activeOnDayWhere(ymd) {
+  const start = sqlDayStart(ymd);
+  const end = sqlDayEndExclusive(ymd);
+  return {
+    [Op.or]: [
+      { created_at: { [Op.gte]: start, [Op.lt]: end } },
+      { updated_at: { [Op.gte]: start, [Op.lt]: end } },
+    ],
+  };
+}
+
+function withActiveOnDay(clause, ymd) {
+  return {
+    ...clause,
+    [Op.and]: [
+      ...(Array.isArray(clause[Op.and])
+        ? clause[Op.and]
+        : clause[Op.and]
+          ? [clause[Op.and]]
+          : []),
+      activeOnDayWhere(ymd),
+    ],
+  };
+}
+
+function creditCheckFromParts(
+  customer,
+  bals,
+  extraAmount,
+  thisAr = 0,
+) {
+  const extra = Math.max(0, Number(extraAmount) || 0);
+  if (isWalkInCustomer(customer)) {
+    return {
+      creditLimit: 0,
+      outstanding: 0,
+      extra,
+      projected: extra,
+      available: 0,
+      unlimited: false,
+      overLimit: extra > 0.009,
+    };
+  }
+  const parsedLimit = parseCreditLimitValue(customer?.credit_limit);
+  const unlimited = parsedLimit == null;
+  const creditLimit = parsedLimit ?? 0;
+  let outstanding = Math.max(0, Number(bals?.receivables) || 0);
+  outstanding = Math.max(0, Number((outstanding - (Number(thisAr) || 0)).toFixed(2)));
+  const projected = Number((outstanding + extra).toFixed(2));
+  const available = unlimited
+    ? null
+    : Math.max(0, Number((creditLimit - outstanding).toFixed(2)));
+  return {
+    creditLimit,
+    outstanding,
+    extra,
+    projected,
+    available,
+    unlimited,
+    overLimit: !unlimited && projected > creditLimit + 0.01,
+  };
+}
+
+function applyCreditCheckFields(row, check) {
+  row.credit_limit = check.creditLimit;
+  row.credit_outstanding = check.outstanding;
+  row.credit_available = check.available;
+  row.credit_projected = check.projected;
+  row.credit_unlimited = check.unlimited;
+  row.credit_over_limit = check.overLimit;
+}
+
+async function loadCreditLimitParts(facilityId, customerNos, invoiceRefs = []) {
+  const nos = [
+    ...new Set(
+      (customerNos || []).map((n) => String(n || "").trim()).filter(Boolean),
+    ),
+  ];
+  const refs = [
+    ...new Set(
+      (invoiceRefs || []).map((n) => String(n || "").trim()).filter(Boolean),
+    ),
+  ];
+  const customerByNo = new Map();
+  if (facilityId && nos.length && db.Customer) {
+    const customers = await db.Customer.findAll({
+      where: { facilityId, customerNo: { [Op.in]: nos } },
+      attributes: ["customerNo", "credit_limit", "customer_type"],
+      raw: true,
+    });
+    for (const c of customers || []) {
+      customerByNo.set(String(c.customerNo), c);
+    }
+  }
+  const balsMap = await getCustomerLedgerBalancesMany(facilityId, nos);
+  const arByRef = new Map();
+  if (facilityId && refs.length) {
+    const rows = await db.sequelize.query(
+      `SELECT reference_number AS invoice_ref,
+              COALESCE(SUM(
+                CASE WHEN type IN ('receivable', 'recevable') THEN dr - cr ELSE 0 END
+              ), 0) AS ar
+       FROM general_ledger
+       WHERE facility_id = :facilityId
+         AND reference_number IN (:refs)
+         AND type IN ('receivable', 'recevable')
+       GROUP BY reference_number`,
+      {
+        replacements: { facilityId, refs },
+        type: db.sequelize.QueryTypes.SELECT,
+      },
+    );
+    for (const row of rows || []) {
+      arByRef.set(
+        String(row.invoice_ref || "").trim(),
+        Math.max(0, parseFloat(row.ar) || 0),
+      );
+    }
+  }
+  return { customerByNo, balsMap, arByRef };
 }
 
 /** AR outstanding vs customer.credit_limit. Null = not enforced. 0 = no credit. */
@@ -1972,20 +2110,11 @@ exports.listVerificationInvoices = async (req, res) => {
     const todayYmd = /^\d{4}-\d{2}-\d{2}$/.test(dateParam)
       ? dateParam
       : moment().format("YYYY-MM-DD");
-    const createdToday = db.sequelize.where(
-      db.sequelize.fn("DATE", db.sequelize.col("created_at")),
-      todayYmd,
-    );
-    const updatedToday = db.sequelize.where(
-      db.sequelize.fn("DATE", db.sequelize.col("updated_at")),
-      todayYmd,
-    );
-
     const rows = await db.SaleWorkflow.findAll({
       where: {
         facility_id: facilityId,
         status: { [Op.in]: VERIFICATION_EDIT_STATUSES },
-        [Op.or]: [createdToday, updatedToday],
+        ...activeOnDayWhere(todayYmd),
       },
       order: [
         ["created_at", "DESC"],
@@ -2743,13 +2872,19 @@ exports.getCashierQueueSnapshot = async (req, res) => {
     const paidModeWhere = {
       facility_id: facilityId,
       status: [...SEPARATION_QUEUE_STATUSES],
+      [Op.and]: [
+        db.sequelize.where(
+          db.sequelize.cast(db.sequelize.col("history"), "CHAR"),
+          { [Op.like]: "%pending_payment_mode%" },
+        ),
+      ],
     };
     if (where.branch_id) paidModeWhere.branch_id = where.branch_id;
     const paidModeRows = await db.SaleWorkflow.findAll({
       attributes: ["sale_code", "status", "updated_at", "history"],
       where: paidModeWhere,
       raw: true,
-      limit: 400,
+      limit: 100,
     });
     const paidModePending = (paidModeRows || []).filter((r) =>
       getPendingPaymentMode(r.history),
@@ -2826,7 +2961,13 @@ exports.getTillReport = async (req, res) => {
         ? String(userId).trim()
         : "";
 
-    const replacements = { facilityId, histFrom, histTo };
+    const replacements = {
+      facilityId,
+      histFrom,
+      histTo,
+      histFromStart: sqlDayStart(histFrom),
+      histToEnd: sqlDayEndExclusive(histTo),
+    };
     let collectorClause = "";
     if (cashierUserId) {
       replacements.cashierUserId = cashierUserId;
@@ -2852,7 +2993,8 @@ exports.getTillReport = async (req, res) => {
        WHERE ce.facilityId = :facilityId
          AND ce.type = 'deposit'
          AND ce.cost > 0
-         AND DATE(ce.created_at) BETWEEN :histFrom AND :histTo
+         AND ce.created_at >= :histFromStart
+         AND ce.created_at < :histToEnd
          AND (
            ce.description LIKE 'Sale payment%'
            OR ce.link_id LIKE 'INV-%'
@@ -3038,25 +3180,7 @@ exports.getCashierDashboard = async (req, res) => {
       histTo = tmp;
     }
 
-    const createdToday = db.sequelize.where(
-      db.sequelize.fn("DATE", db.sequelize.col("created_at")),
-      todayYmd,
-    );
-    const updatedToday = db.sequelize.where(
-      db.sequelize.fn("DATE", db.sequelize.col("updated_at")),
-      todayYmd,
-    );
-    const withActiveToday = (clause) => ({
-      ...clause,
-      [Op.and]: [
-        ...(Array.isArray(clause[Op.and])
-          ? clause[Op.and]
-          : clause[Op.and]
-            ? [clause[Op.and]]
-            : []),
-        { [Op.or]: [createdToday, updatedToday] },
-      ],
-    });
+    const withActiveToday = (clause) => withActiveOnDay(clause, todayYmd);
 
     const where = {
       facility_id: facilityId,
@@ -3111,14 +3235,149 @@ exports.getCashierDashboard = async (req, res) => {
       ];
     }
 
-    const pending =
-      ct === "credit"
+    const skipPending = ct === "credit";
+    const skipCreditTab =
+      ct === "cash" ||
+      ct === "transfer" ||
+      ct === "card" ||
+      ct === "split" ||
+      ct === "discount" ||
+      ct === "mode" ||
+      ct === "deposit" ||
+      ct === "apply_credit";
+    const skipDepositTab =
+      ct === "cash" ||
+      ct === "transfer" ||
+      ct === "split" ||
+      ct === "credit" ||
+      ct === "discount" ||
+      ct === "mode";
+    const skipDiscountTab =
+      ct === "cash" ||
+      ct === "transfer" ||
+      ct === "split" ||
+      ct === "credit" ||
+      ct === "mode" ||
+      ct === "deposit";
+    const skipModeTab =
+      ct === "cash" ||
+      ct === "transfer" ||
+      ct === "split" ||
+      ct === "credit" ||
+      ct === "discount" ||
+      ct === "deposit";
+
+    const creditWhere = {
+      facility_id: facilityId,
+      status: "awaiting_credit_approval",
+      payment_type: ["credit", "deposit", "apply_credit"],
+    };
+    const depositWhere = {
+      facility_id: facilityId,
+      status: ["awaiting_payment", "awaiting_cashier_confirm"],
+      payment_type: ["deposit", "apply_deposit", "apply_credit"],
+    };
+    const discountWhere = {
+      facility_id: facilityId,
+      status: "awaiting_discount_approval",
+    };
+    const modeWhere = {
+      facility_id: facilityId,
+      status: "awaiting_payment_mode_approval",
+    };
+    const modePaidWhere = {
+      facility_id: facilityId,
+      status: [...SEPARATION_QUEUE_STATUSES],
+    };
+    if (branchId && branchId !== "all") {
+      const bid = parseInt(branchId, 10);
+      if (Number.isFinite(bid) && bid > 0) {
+        creditWhere.branch_id = bid;
+        depositWhere.branch_id = bid;
+        discountWhere.branch_id = bid;
+        modeWhere.branch_id = bid;
+        modePaidWhere.branch_id = bid;
+      }
+    }
+
+    const [
+      pending,
+      creditPending,
+      skippedDeposit,
+      depositPending,
+      discountPending,
+      modePending,
+      modePaidCandidates,
+    ] = await Promise.all([
+      skipPending
         ? []
-        : await db.SaleWorkflow.findAll({
+        : db.SaleWorkflow.findAll({
             where: withActiveToday(where),
             order: [["created_at", "DESC"]],
             limit: 200,
-          });
+          }),
+      skipCreditTab
+        ? []
+        : db.SaleWorkflow.findAll({
+            where: withActiveToday(creditWhere),
+            order: [["created_at", "DESC"]],
+            limit: 200,
+          }),
+      skipDepositTab
+        ? []
+        : db.SaleWorkflow.findAll({
+            where: withActiveToday({
+              facility_id: facilityId,
+              payment_type: ["deposit", "apply_deposit", "apply_credit"],
+              status: [
+                "invoice_separation",
+                "credit_approved",
+                "final_invoice",
+                "payment_confirmed",
+              ],
+            }),
+            limit: 50,
+          }),
+      skipDepositTab
+        ? []
+        : db.SaleWorkflow.findAll({
+            where: withActiveToday(depositWhere),
+            order: [["created_at", "DESC"]],
+            limit: 200,
+          }),
+      skipDiscountTab
+        ? []
+        : db.SaleWorkflow.findAll({
+            where: withActiveToday(discountWhere),
+            order: [["created_at", "DESC"]],
+            limit: 200,
+          }),
+      skipModeTab
+        ? []
+        : db.SaleWorkflow.findAll({
+            where: modeWhere,
+            order: [
+              ["updated_at", "DESC"],
+              ["created_at", "DESC"],
+            ],
+            limit: 200,
+          }),
+      skipModeTab
+        ? []
+        : db.SaleWorkflow.findAll({
+            where: {
+              ...modePaidWhere,
+              [Op.and]: [
+                db.sequelize.where(
+                  db.sequelize.cast(db.sequelize.col("history"), "CHAR"),
+                  { [Op.like]: "%pending_payment_mode%" },
+                ),
+              ],
+            },
+            order: [["updated_at", "DESC"]],
+            limit: 100,
+          }),
+    ]);
 
     const pendingRows = pending.map((r) => {
       const plain = r.toJSON();
@@ -3136,22 +3395,9 @@ exports.getCashierDashboard = async (req, res) => {
       };
     });
     for (const row of pendingRows) {
-      const pt = String(row.payment_type || "").toLowerCase();
-      if (pt !== "credit_split") continue;
-      const creditPortion = Number(row.split_progress?.credit_allocated) || 0;
-      // Check limit only against credit already set on this invoice.
-      const extraAmount = creditPortion > 0.05 ? creditPortion : 0;
-      const check = await getCreditLimitCheck(facilityId, row.customer_no, {
-        extraAmount,
-        excludeInvoiceRef: row.sale_code,
-      });
-      row.credit_limit = check.creditLimit;
-      row.credit_outstanding = check.outstanding;
-      row.credit_available = check.available;
-      row.credit_projected = check.projected;
-      row.credit_unlimited = check.unlimited;
-      row.credit_over_limit = extraAmount > 0.05 ? check.overLimit : false;
-      row.credit_awaiting_collection = false;
+      if (String(row.payment_type || "").toLowerCase() === "credit_split") {
+        row.credit_awaiting_collection = false;
+      }
     }
 
     // Resolve collector display names for split progress (when only user id stored)
@@ -3164,39 +3410,11 @@ exports.getCashierDashboard = async (req, res) => {
 
     // Credit sales awaiting approval (Verification Points → Credit tab)
     // Fresh Apply Deposit invoices use awaiting_payment — only deposit remainders land here
-    const creditWhere = {
-      facility_id: facilityId,
-      status: "awaiting_credit_approval",
-      payment_type: ["credit", "deposit", "apply_credit"],
-    };
-    if (branchId && branchId !== "all") {
-      const bid = parseInt(branchId, 10);
-      if (Number.isFinite(bid) && bid > 0) creditWhere.branch_id = bid;
-    }
-    const creditPending =
-      ct === "cash" ||
-      ct === "transfer" ||
-      ct === "card" ||
-      ct === "split" ||
-      ct === "discount" ||
-      ct === "mode" ||
-      ct === "deposit" ||
-      ct === "apply_credit"
-        ? []
-        : await db.SaleWorkflow.findAll({
-            where: withActiveToday(creditWhere),
-            order: [["created_at", "DESC"]],
-            limit: 200,
-          });
     const creditRows = [];
     for (const r of creditPending) {
       const plain = r.toJSON();
       const meta = stageMeta(plain.status);
       const split_progress = buildSplitProgressForRow(plain);
-      const check = await getCreditLimitCheck(facilityId, plain.customer_no, {
-        extraAmount: Number(plain.amount) || 0,
-        excludeInvoiceRef: plain.sale_code,
-      });
       creditRows.push({
         ...plain,
         history: normalizeHistory(plain.history),
@@ -3205,12 +3423,6 @@ exports.getCashierDashboard = async (req, res) => {
         status_color: meta?.color || "rose",
         amount: Number(plain.amount) || 0,
         split_progress,
-        credit_limit: check.creditLimit,
-        credit_outstanding: check.outstanding,
-        credit_available: check.available,
-        credit_projected: check.projected,
-        credit_unlimited: check.unlimited,
-        credit_over_limit: check.overLimit,
       });
     }
 
@@ -3218,6 +3430,7 @@ exports.getCashierDashboard = async (req, res) => {
     // onto Credit when the customer had ₦0 prepaid balance — they belong on the
     // matching Apply tab.
     const remainingCredit = [];
+    const creditRestoreWrites = [];
     for (const row of creditRows) {
       const modes = Array.isArray(row.payment_modes)
         ? row.payment_modes
@@ -3246,8 +3459,8 @@ exports.getCashierDashboard = async (req, res) => {
         `Awaiting ${applyLabel} — no balance available; Apply is blocked until a balance exists`,
         { payment_modes: modes },
       );
-      try {
-        await db.SaleWorkflow.update(
+      creditRestoreWrites.push(
+        db.SaleWorkflow.update(
           {
             payment_type: restoreType,
             status: nextStatus,
@@ -3256,10 +3469,13 @@ exports.getCashierDashboard = async (req, res) => {
           {
             where: saleWorkflowByInvoiceWhere(facilityId, row.sale_code),
           },
-        );
-      } catch (_) {
-        remainingCredit.push(row);
-      }
+        ).catch(() => {
+          remainingCredit.push(row);
+        }),
+      );
+    }
+    if (creditRestoreWrites.length) {
+      await Promise.all(creditRestoreWrites);
     }
     creditRows.length = 0;
     creditRows.push(...remainingCredit);
@@ -3307,19 +3523,10 @@ exports.getCashierDashboard = async (req, res) => {
 
     // Credit approval that skipped Apply Deposit left the sale ledger queued.
     // Put those invoices back on Apply Deposit so the deposit can still be posted.
-    const skippedDeposit = await db.SaleWorkflow.findAll({
-      where: withActiveToday({
-        facility_id: facilityId,
-        payment_type: ["deposit", "apply_deposit", "apply_credit"],
-        status: [
-          "invoice_separation",
-          "credit_approved",
-          "final_invoice",
-          "payment_confirmed",
-        ],
-      }),
-      limit: 50,
-    });
+    const skippedSaves = [];
+    const depositSeen = new Set(
+      (depositPending || []).map((r) => String(r.sale_code || "")),
+    );
     for (const row of skippedDeposit) {
       if (!depositSkippedBeforeLedger(row)) continue;
       row.status = "awaiting_payment";
@@ -3330,31 +3537,17 @@ exports.getCashierDashboard = async (req, res) => {
         "Returned to Apply Deposit — credit was approved before the deposit was applied",
       );
       if (typeof row.changed === "function") row.changed("history", true);
-      await row.save();
+      const code = String(row.sale_code || "");
+      if (code && !depositSeen.has(code)) {
+        depositPending.push(row);
+        depositSeen.add(code);
+      }
+      skippedSaves.push(row.save().catch(() => {}));
+    }
+    if (skippedSaves.length) {
+      await Promise.all(skippedSaves);
     }
 
-    const depositWhere = {
-      facility_id: facilityId,
-      status: ["awaiting_payment", "awaiting_cashier_confirm"],
-      payment_type: ["deposit", "apply_deposit", "apply_credit"],
-    };
-    if (branchId && branchId !== "all") {
-      const bid = parseInt(branchId, 10);
-      if (Number.isFinite(bid) && bid > 0) depositWhere.branch_id = bid;
-    }
-    const depositPending =
-      ct === "cash" ||
-      ct === "transfer" ||
-      ct === "split" ||
-      ct === "credit" ||
-      ct === "discount" ||
-      ct === "mode"
-        ? []
-        : await db.SaleWorkflow.findAll({
-            where: withActiveToday(depositWhere),
-            order: [["created_at", "DESC"]],
-            limit: 200,
-          });
     const depositRows = depositPending.map((r) => {
       const plain = r.toJSON();
       const meta = stageMeta(plain.status);
@@ -3379,20 +3572,51 @@ exports.getCashierDashboard = async (req, res) => {
         [
           ...depositRows.map((r) => r.customer_no),
           ...creditRows.map((r) => r.customer_no),
+          ...pendingRows
+            .filter(
+              (r) => String(r.payment_type || "").toLowerCase() === "credit_split",
+            )
+            .map((r) => r.customer_no),
         ].filter(Boolean),
       ),
     ];
-    const depositBalByCustomer = new Map();
-    await Promise.all(
-      depositCustomerNos.map(async (cno) => {
-        try {
-          const bals = await getCustomerLedgerBalances(facilityId, cno);
-          depositBalByCustomer.set(String(cno), Number(bals?.deposit) || 0);
-        } catch (_) {
-          depositBalByCustomer.set(String(cno), 0);
-        }
-      }),
+    const creditSpecs = [];
+    for (const row of pendingRows) {
+      if (String(row.payment_type || "").toLowerCase() !== "credit_split") {
+        continue;
+      }
+      const creditPortion = Number(row.split_progress?.credit_allocated) || 0;
+      const extraAmount = creditPortion > 0.05 ? creditPortion : 0;
+      creditSpecs.push({
+        row,
+        extraAmount,
+        excludeInvoiceRef: row.sale_code,
+        overLimitIfExtra: true,
+      });
+    }
+    for (const row of creditRows) {
+      creditSpecs.push({
+        row,
+        extraAmount: Number(row.amount) || 0,
+        excludeInvoiceRef: row.sale_code,
+      });
+    }
+    const parts = await loadCreditLimitParts(
+      facilityId,
+      depositCustomerNos,
+      [
+        ...creditSpecs.map((s) => s.excludeInvoiceRef),
+        ...depositRows.map((r) => r.sale_code),
+      ],
     );
+    const depositBalByCustomer = new Map();
+    for (const cno of depositCustomerNos) {
+      const key = String(cno);
+      depositBalByCustomer.set(
+        key,
+        Number(parts.balsMap.get(key)?.deposit) || 0,
+      );
+    }
     for (const row of [...depositRows, ...creditRows]) {
       row.deposit_available =
         depositBalByCustomer.get(String(row.customer_no || "")) || 0;
@@ -3413,40 +3637,28 @@ exports.getCashierDashboard = async (req, res) => {
       const remainder = Number(row.credit_remainder) || 0;
       const extraAmount =
         remainder > 0.05 ? remainder : Number(row.amount) || 0;
-      const check = await getCreditLimitCheck(facilityId, row.customer_no, {
+      creditSpecs.push({
+        row,
         extraAmount,
         excludeInvoiceRef: row.sale_code,
       });
-      row.credit_limit = check.creditLimit;
-      row.credit_outstanding = check.outstanding;
-      row.credit_available = check.available;
-      row.credit_projected = check.projected;
-      row.credit_unlimited = check.unlimited;
-      row.credit_over_limit = check.overLimit;
+    }
+    for (const spec of creditSpecs) {
+      const no = String(spec.row.customer_no || "").trim();
+      const check = creditCheckFromParts(
+        parts.customerByNo.get(no),
+        parts.balsMap.get(no),
+        spec.extraAmount,
+        parts.arByRef.get(String(spec.excludeInvoiceRef || "").trim()) || 0,
+      );
+      applyCreditCheckFields(spec.row, check);
+      if (spec.overLimitIfExtra) {
+        spec.row.credit_over_limit =
+          spec.extraAmount > 0.05 ? check.overLimit : false;
+      }
     }
 
     // Discounted invoices awaiting approval before Verification Points
-    const discountWhere = {
-      facility_id: facilityId,
-      status: "awaiting_discount_approval",
-    };
-    if (branchId && branchId !== "all") {
-      const bid = parseInt(branchId, 10);
-      if (Number.isFinite(bid) && bid > 0) discountWhere.branch_id = bid;
-    }
-    const discountPending =
-      ct === "cash" ||
-      ct === "transfer" ||
-      ct === "split" ||
-      ct === "credit" ||
-      ct === "mode" ||
-      ct === "deposit"
-        ? []
-        : await db.SaleWorkflow.findAll({
-            where: withActiveToday(discountWhere),
-            order: [["created_at", "DESC"]],
-            limit: 200,
-          });
     const discountRows = discountPending.map((r) => {
       const plain = r.toJSON();
       const meta = stageMeta(plain.status);
@@ -3463,42 +3675,6 @@ exports.getCashierDashboard = async (req, res) => {
     // Unpaid invoices stay on Cash / Transfer / POS / Credit until someone
     // actually requests a switch. Do not date-filter — requests stay visible
     // until they are approved or rejected.
-    const modeWhere = {
-      facility_id: facilityId,
-      status: "awaiting_payment_mode_approval",
-    };
-    const modePaidWhere = {
-      facility_id: facilityId,
-      status: [...SEPARATION_QUEUE_STATUSES],
-    };
-    if (branchId && branchId !== "all") {
-      const bid = parseInt(branchId, 10);
-      if (Number.isFinite(bid) && bid > 0) {
-        modeWhere.branch_id = bid;
-        modePaidWhere.branch_id = bid;
-      }
-    }
-    const skipModeTab =
-      ct === "cash" ||
-      ct === "transfer" ||
-      ct === "split" ||
-      ct === "credit" ||
-      ct === "discount" ||
-      ct === "deposit";
-    const modePending = skipModeTab
-      ? []
-      : await db.SaleWorkflow.findAll({
-          where: modeWhere,
-          order: [["updated_at", "DESC"], ["created_at", "DESC"]],
-          limit: 200,
-        });
-    const modePaidCandidates = skipModeTab
-      ? []
-      : await db.SaleWorkflow.findAll({
-          where: modePaidWhere,
-          order: [["updated_at", "DESC"]],
-          limit: 400,
-        });
     const modeByCode = new Map();
     for (const r of modePending) {
       modeByCode.set(String(r.sale_code), r);
@@ -3546,12 +3722,10 @@ exports.getCashierDashboard = async (req, res) => {
         where: {
           facilityId,
           type: "discount",
-          [Op.and]: [
-            db.sequelize.where(
-              db.sequelize.fn("DATE", db.sequelize.col("created_at")),
-              todayYmd,
-            ),
-          ],
+          created_at: {
+            [Op.gte]: sqlDayStart(todayYmd),
+            [Op.lt]: sqlDayEndExclusive(todayYmd),
+          },
         },
         attributes: ["receiptNo", "cost", "description"],
       });
@@ -3702,6 +3876,8 @@ exports.getCashierDashboard = async (req, res) => {
       facilityId,
       histFrom,
       histTo,
+      histFromStart: sqlDayStart(histFrom),
+      histToEnd: sqlDayEndExclusive(histTo),
     };
     let branchClause = "";
     let collectorClause = "";
@@ -3717,32 +3893,174 @@ exports.getCashierDashboard = async (req, res) => {
       collectorClause = "AND ce.created_by = :cashierUserId";
     }
 
-    const todayRows = await db.sequelize.query(
-      `SELECT
-         LOWER(TRIM(ce.mode_of_payment)) AS mode_of_payment,
-         SUM(ce.cost) AS total
-       FROM customer_entries ce
-       WHERE ce.facilityId = :facilityId
-         AND ce.type = 'deposit'
-         AND ce.cost > 0
-         AND DATE(ce.created_at) BETWEEN :histFrom AND :histTo
-         AND (
-           ce.description LIKE 'Sale payment%'
-           OR ce.link_id LIKE 'INV-%'
-           OR ce.receiptNo LIKE 'INV-%'
-           OR ce.receiptNo LIKE 'AD-%'
-           OR ce.description LIKE '%advance%'
-           OR ce.description LIKE '%Advance%'
-           OR ce.description LIKE '%Verification Points advance%' OR ce.description LIKE '%Collection Points advance%'
-         )
-         ${branchClause}
-         ${collectorClause}
-       GROUP BY LOWER(TRIM(ce.mode_of_payment))`,
-      {
-        replacements: todayReplacements,
-        type: db.Sequelize.QueryTypes.SELECT,
+    const historyWhere = {
+      facility_id: facilityId,
+      status: [
+        "payment_confirmed",
+        "invoice_separation",
+        "final_invoice",
+        "warehouse_picking",
+        "dual_signature",
+        "goods_released",
+        "completed",
+        "credit_approved",
+        "reversed",
+        "cancelled",
+      ],
+      payment_type: [
+        "cash",
+        "transfer",
+        "bank",
+        "card",
+        "split",
+        "credit",
+        "credit_split",
+        "deposit",
+        "apply_credit",
+      ],
+      updated_at: {
+        [Op.gte]: sqlDayStart(histFrom),
+        [Op.lt]: sqlDayEndExclusive(histTo),
       },
-    );
+    };
+    if (branchId && branchId !== "all") {
+      const bid = parseInt(branchId, 10);
+      if (Number.isFinite(bid) && bid > 0) historyWhere.branch_id = bid;
+    }
+    if (ct === "cash") historyWhere.payment_type = ["cash", "split", "credit_split"];
+    else if (ct === "transfer")
+      historyWhere.payment_type = ["transfer", "bank", "split", "credit_split"];
+    else if (ct === "card")
+      historyWhere.payment_type = ["card", "split", "credit_split"];
+    else if (ct === "split") historyWhere.payment_type = ["split", "credit_split"];
+    else if (ct === "credit") historyWhere.payment_type = ["credit"];
+    else if (ct === "deposit") historyWhere.payment_type = ["deposit"];
+    else if (ct === "apply_credit") historyWhere.payment_type = ["apply_credit"];
+
+    const [
+      todayRows,
+      tillSpend,
+      handed,
+      approvedCreditTodayRows,
+      advanceRows,
+      history,
+    ] = await Promise.all([
+      db.sequelize.query(
+        `SELECT
+           LOWER(TRIM(ce.mode_of_payment)) AS mode_of_payment,
+           SUM(ce.cost) AS total
+         FROM customer_entries ce
+         WHERE ce.facilityId = :facilityId
+           AND ce.type = 'deposit'
+           AND ce.cost > 0
+           AND ce.created_at >= :histFromStart
+           AND ce.created_at < :histToEnd
+           AND (
+             ce.description LIKE 'Sale payment%'
+             OR ce.link_id LIKE 'INV-%'
+             OR ce.receiptNo LIKE 'INV-%'
+             OR ce.receiptNo LIKE 'AD-%'
+             OR ce.description LIKE '%advance%'
+             OR ce.description LIKE '%Advance%'
+             OR ce.description LIKE '%Verification Points advance%' OR ce.description LIKE '%Collection Points advance%'
+           )
+           ${branchClause}
+           ${collectorClause}
+         GROUP BY LOWER(TRIM(ce.mode_of_payment))`,
+        {
+          replacements: todayReplacements,
+          type: db.Sequelize.QueryTypes.SELECT,
+        },
+      ),
+      loadTillSpend({
+        facilityId,
+        fromDate: histFrom,
+        toDate: histTo,
+        cashierUserId: cashierUserId || null,
+      }),
+      loadHandedToSafe({
+        facilityId,
+        fromDate: histFrom,
+        toDate: histTo,
+        cashierUserId: cashierUserId || null,
+      }),
+      db.sequelize.query(
+        `SELECT
+           COALESCE(SUM(sw.amount), 0) AS total,
+           COUNT(*) AS cnt
+         FROM sale_workflows sw
+         WHERE sw.facility_id = :facilityId
+           AND sw.payment_type IN ('credit')
+           AND sw.status IN (
+             'credit_approved',
+             'invoice_separation',
+             'final_invoice',
+             'warehouse_picking',
+             'dual_signature',
+             'goods_released',
+             'completed'
+           )
+           AND sw.amount > 0
+           AND sw.updated_at >= :histFromStart
+           AND sw.updated_at < :histToEnd
+           ${
+             branchId && branchId !== "all" && Number.isFinite(parseInt(branchId, 10))
+               ? "AND sw.branch_id = :branchId"
+               : ""
+           }`,
+        {
+          replacements: todayReplacements,
+          type: db.Sequelize.QueryTypes.SELECT,
+        },
+      ),
+      db.sequelize.query(
+        `SELECT
+           ce.entry_id,
+           ce.receiptNo AS sale_code,
+           ce.link_id AS link_id,
+           ce.customerNo AS customer_no,
+           COALESCE(c.fullname, ce.customerNo) AS customer_name,
+           ce.mode_of_payment AS payment_type,
+           ce.cost AS amount,
+           ce.description,
+           ce.created_at AS updated_at,
+           ce.created_at AS createdAt
+         FROM customer_entries ce
+         LEFT JOIN customers c
+           ON c.customerNo = ce.customerNo
+          AND c.facilityId = ce.facilityId
+         WHERE ce.facilityId = :facilityId
+           AND ce.type = 'deposit'
+           AND ce.cost > 0
+           AND (
+             ce.receiptNo LIKE 'AD-%'
+             OR ce.description LIKE '%advance%'
+             OR ce.description LIKE '%Advance%'
+             OR ce.description LIKE '%collection points advance%'
+             OR ce.description LIKE '%Collection Points advance%'
+             OR ce.description LIKE '%verification points advance%'
+             OR ce.description LIKE '%Verification Points advance%'
+           )
+           AND (
+             ce.description NOT LIKE 'Sale payment%'
+           )
+           AND ce.created_at >= :histFromStart
+           AND ce.created_at < :histToEnd
+           ${branchClause}
+           ${collectorClause}
+         ORDER BY ce.created_at DESC
+         LIMIT 300`,
+        {
+          replacements: todayReplacements,
+          type: db.Sequelize.QueryTypes.SELECT,
+        },
+      ),
+      db.SaleWorkflow.findAll({
+        where: historyWhere,
+        order: [["updated_at", "DESC"]],
+        limit: 120,
+      }),
+    ]);
 
     let collected_cash = 0;
     let collected_transfer = 0;
@@ -3768,12 +4086,6 @@ exports.getCashierDashboard = async (req, res) => {
       }
     }
 
-    const tillSpend = await loadTillSpend({
-      facilityId,
-      fromDate: histFrom,
-      toDate: histTo,
-      cashierUserId: cashierUserId || null,
-    });
     const imprest_cash = tillMoney(tillSpend.imprest?.cash);
     const imprest_card = tillMoney(tillSpend.imprest?.card);
     const imprest_transfer = tillMoney(tillSpend.imprest?.transfer);
@@ -3784,12 +4096,6 @@ exports.getCashierDashboard = async (req, res) => {
     const expenses_cash = tillMoney(tillSpend.cash);
     const expenses_card = tillMoney(tillSpend.card);
     const expenses_transfer = tillMoney(tillSpend.transfer);
-    const handed = await loadHandedToSafe({
-      facilityId,
-      fromDate: histFrom,
-      toDate: histTo,
-      cashierUserId: cashierUserId || null,
-    });
     const handed_cash = tillMoney(handed.cash);
     const handed_card = tillMoney(handed.card);
     const handed_transfer = tillMoney(handed.transfer);
@@ -3809,79 +4115,10 @@ exports.getCashierDashboard = async (req, res) => {
       handed_transfer,
     );
 
-    // Credit invoices approved today (left awaiting_credit_approval)
-    const approvedCreditTodayRows = await db.sequelize.query(
-      `SELECT
-         COALESCE(SUM(sw.amount), 0) AS total,
-         COUNT(*) AS cnt
-       FROM sale_workflows sw
-       WHERE sw.facility_id = :facilityId
-         AND sw.payment_type IN ('credit')
-         AND sw.status IN (
-           'credit_approved',
-           'invoice_separation',
-           'final_invoice',
-           'warehouse_picking',
-           'dual_signature',
-           'goods_released',
-           'completed'
-         )
-         AND sw.amount > 0
-         AND DATE(sw.updated_at) BETWEEN :histFrom AND :histTo
-         ${
-           branchId && branchId !== "all" && Number.isFinite(parseInt(branchId, 10))
-             ? "AND sw.branch_id = :branchId"
-             : ""
-         }`,
-      {
-        replacements: todayReplacements,
-        type: db.Sequelize.QueryTypes.SELECT,
-      },
-    );
     const approved_credit_today =
       Number(approvedCreditTodayRows?.[0]?.total) || 0;
     const approved_credit_count_today =
       Number(approvedCreditTodayRows?.[0]?.cnt) || 0;
-
-    // Recent customer advances for Verification Points history (Cash / Transfer tabs)
-    const advanceRows = await db.sequelize.query(
-      `SELECT
-         ce.entry_id,
-         ce.receiptNo AS sale_code,
-         ce.link_id AS link_id,
-         ce.customerNo AS customer_no,
-         COALESCE(c.fullname, ce.customerNo) AS customer_name,
-         ce.mode_of_payment AS payment_type,
-         ce.cost AS amount,
-         ce.description,
-         ce.created_at AS updated_at,
-         ce.created_at AS createdAt
-       FROM customer_entries ce
-       LEFT JOIN customers c
-         ON c.customerNo = ce.customerNo
-        AND c.facilityId = ce.facilityId
-       WHERE ce.facilityId = :facilityId
-         AND ce.type = 'deposit'
-         AND ce.cost > 0
-         AND (
-           ce.receiptNo LIKE 'AD-%'
-           OR LOWER(ce.description) LIKE '%advance%'
-           OR LOWER(ce.description) LIKE '%collection points advance%'
-           OR LOWER(ce.description) LIKE '%verification points advance%'
-         )
-         AND (
-           ce.description NOT LIKE 'Sale payment%'
-         )
-         AND DATE(ce.created_at) BETWEEN :histFrom AND :histTo
-         ${branchClause}
-         ${collectorClause}
-       ORDER BY ce.created_at DESC
-       LIMIT 300`,
-      {
-        replacements: todayReplacements,
-        type: db.Sequelize.QueryTypes.SELECT,
-      },
-    );
 
     const advance_history = (advanceRows || []).map((r) => {
       const mode = String(r.payment_type || "").toLowerCase().trim();
@@ -3934,51 +4171,6 @@ exports.getCashierDashboard = async (req, res) => {
         applied_deposit_count_today += 1;
       }
     }
-
-    // Confirmed workflow history (recent)
-    const historyWhere = {
-      facility_id: facilityId,
-      status: [
-        "payment_confirmed",
-        "invoice_separation",
-        "final_invoice",
-        "warehouse_picking",
-        "dual_signature",
-        "goods_released",
-        "completed",
-        "credit_approved",
-        "reversed",
-        "cancelled",
-      ],
-      payment_type: ["cash", "transfer", "bank", "card", "split", "credit", "credit_split", "deposit", "apply_credit"],
-    };
-    if (branchId && branchId !== "all") {
-      const bid = parseInt(branchId, 10);
-      if (Number.isFinite(bid) && bid > 0) historyWhere.branch_id = bid;
-    }
-    if (ct === "cash") historyWhere.payment_type = ["cash", "split", "credit_split"];
-    else if (ct === "transfer")
-      historyWhere.payment_type = ["transfer", "bank", "split", "credit_split"];
-    else if (ct === "card")
-      historyWhere.payment_type = ["card", "split", "credit_split"];
-    else if (ct === "split") historyWhere.payment_type = ["split", "credit_split"];
-    else if (ct === "credit") historyWhere.payment_type = ["credit"];
-    else if (ct === "deposit") historyWhere.payment_type = ["deposit"];
-    else if (ct === "apply_credit") historyWhere.payment_type = ["apply_credit"];
-
-    // History is always date-scoped (default: today)
-    historyWhere.updated_at = {
-      [Op.between]: [
-        new Date(`${histFrom}T00:00:00.000`),
-        new Date(`${histTo}T23:59:59.999`),
-      ],
-    };
-
-    const history = await db.SaleWorkflow.findAll({
-      where: historyWhere,
-      order: [["updated_at", "DESC"]],
-      limit: 500,
-    });
 
     const workflowHistory = history.map((r) => {
       const plain = r.toJSON();
@@ -4201,23 +4393,36 @@ exports.getSeparationDashboard = async (req, res) => {
       };
     };
 
-    const pending = await db.SaleWorkflow.findAll({
-      where: {
-        facility_id: facilityId,
-        status: { [Op.in]: pendingStatuses },
-      },
-      order: [["updated_at", "DESC"]],
-      limit: 200,
-    });
-
-    const parkedModeRows = await db.SaleWorkflow.findAll({
-      where: {
-        facility_id: facilityId,
-        status: "awaiting_payment_mode_approval",
-      },
-      order: [["updated_at", "DESC"]],
-      limit: 200,
-    });
+    const [pending, parkedModeRows, historyRows] = await Promise.all([
+      db.SaleWorkflow.findAll({
+        where: {
+          facility_id: facilityId,
+          status: { [Op.in]: pendingStatuses },
+        },
+        order: [["updated_at", "DESC"]],
+        limit: 200,
+      }),
+      db.SaleWorkflow.findAll({
+        where: {
+          facility_id: facilityId,
+          status: "awaiting_payment_mode_approval",
+        },
+        order: [["updated_at", "DESC"]],
+        limit: 200,
+      }),
+      db.SaleWorkflow.findAll({
+        where: {
+          facility_id: facilityId,
+          status: { [Op.in]: historyStatuses },
+          updated_at: {
+            [Op.gte]: sqlDayStart(historyDate),
+            [Op.lt]: sqlDayEndExclusive(historyDate),
+          },
+        },
+        order: [["updated_at", "DESC"]],
+        limit: 200,
+      }),
+    ]);
     const pendingByCode = new Map(
       pending.map((r) => [String(r.sale_code), r]),
     );
@@ -4228,21 +4433,6 @@ exports.getSeparationDashboard = async (req, res) => {
       if (!pendingByCode.has(code)) pendingByCode.set(code, r);
     }
     const pendingMerged = [...pendingByCode.values()];
-
-    const historyRows = await db.SaleWorkflow.findAll({
-      where: {
-        facility_id: facilityId,
-        status: { [Op.in]: historyStatuses },
-        updated_at: {
-          [Op.between]: [
-            new Date(`${historyDate}T00:00:00.000`),
-            new Date(`${historyDate}T23:59:59.999`),
-          ],
-        },
-      },
-      order: [["updated_at", "DESC"]],
-      limit: 500,
-    });
 
     const historySaleCodes = historyRows.map((r) => r.sale_code).filter(Boolean);
     let packsBySale = new Map();

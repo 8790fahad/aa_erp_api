@@ -5530,97 +5530,87 @@ exports.getCustomersList = async (req, res) => {
       });
     }
 
-    const customerWhere = { facilityId: String(facilityId) };
     const rawBranch = req.query?.branchId ?? req.query?.branch_id;
     const filterBranchId = parseInt(rawBranch, 10);
-    if (Number.isFinite(filterBranchId) && filterBranchId > 0) {
-      customerWhere.branch_id = filterBranchId;
-    }
 
-    const customers = await Customer.findAll({
-      where: customerWhere,
-      order: [["createdAt", "DESC"]],
-      attributes: [
-        "customerNo",
-        "fullname",
-        "company_name",
-        "company_id",
-        "tin",
-        "salutation",
-        "first_name",
-        "last_name",
-        "address",
-        "phone",
-        "mobile",
-        "email",
-        "customer_type",
-        "status",
-        "entity_type",
-        "credit_limit",
-        "receivable_code",
-        "receivable_accural_code",
-        "branch_id",
-        "facilityId",
-        "language",
-        "currency",
-        "payment_terms",
-        "tax_rate",
-        "enable_portal",
-        "remarks",
-        "createdAt",
-      ],
-    });
+    const branchFilter =
+      Number.isFinite(filterBranchId) && filterBranchId > 0
+        ? "AND branch_id = :branchId"
+        : "";
+    const customerReplacements = {
+      facilityId: String(facilityId),
+      ...(Number.isFinite(filterBranchId) && filterBranchId > 0
+        ? { branchId: filterBranchId }
+        : {}),
+    };
 
-    const customerNos = customers.map((c) =>
-      String((c.get ? c.get({ plain: true }) : c).customerNo),
-    );
-
-    const balanceByCustomer = {};
-    if (customerNos.length) {
-      const balanceRows = await db.sequelize.query(
-        `SELECT SUBSTRING_INDEX(transaction_ref, '-', 2) AS customerNo,
-                COALESCE(SUM(CASE
-                  WHEN LOWER(COALESCE(type, '')) IN ('receivable', 'recevable')
-                  THEN dr - cr ELSE 0 END), 0) AS receivables,
-                COALESCE(SUM(CASE
-                  WHEN LOWER(COALESCE(type, '')) = 'deposit'
-                  THEN cr - dr ELSE 0 END), 0) AS deposit
-           FROM general_ledger
-          WHERE facility_id = :facilityId
-            AND transaction_ref LIKE 'CUS-%'
-            AND SUBSTRING_INDEX(transaction_ref, '-', 2) IN (:customerNos)
-          GROUP BY SUBSTRING_INDEX(transaction_ref, '-', 2)`,
+    const [customers, balanceRows, warehouseRows] = await Promise.all([
+      db.sequelize.query(
+        `SELECT
+            customerNo,
+            fullname,
+            company_name,
+            address,
+            phone,
+            mobile,
+            email,
+            customer_type,
+            status,
+            entity_type,
+            credit_limit,
+            branch_id
+           FROM customers
+          WHERE facilityId = :facilityId
+            ${branchFilter}
+          ORDER BY createdAt DESC`,
         {
-          replacements: { facilityId, customerNos },
+          replacements: customerReplacements,
           type: db.Sequelize.QueryTypes.SELECT,
         },
-      );
-      for (const row of balanceRows) {
-        if (!row.customerNo) continue;
-        balanceByCustomer[String(row.customerNo)] = {
-          receivables: Math.max(0, parseFloat(row.receivables) || 0),
-          deposit: Math.max(0, parseFloat(row.deposit) || 0),
-        };
-      }
-    }
+      ),
+      db.sequelize.query(
+        `SELECT transaction_ref AS customerNo,
+                COALESCE(SUM(CASE
+                  WHEN type IN ('receivable', 'recevable') THEN dr - cr ELSE 0 END), 0) AS receivables,
+                COALESCE(SUM(CASE
+                  WHEN type = 'deposit' THEN cr - dr ELSE 0 END), 0) AS deposit
+           FROM general_ledger
+          WHERE facility_id = :facilityId
+            AND type IN ('deposit', 'receivable', 'recevable')
+          GROUP BY transaction_ref`,
+        {
+          replacements: { facilityId: String(facilityId) },
+          type: db.Sequelize.QueryTypes.SELECT,
+        },
+      ),
+      db.sequelize.query(
+        `SELECT id, branch_name, branch_id AS warehouse_code, is_default
+           FROM branches
+          WHERE facilityId = :facilityId`,
+        {
+          replacements: { facilityId: String(facilityId) },
+          type: db.Sequelize.QueryTypes.SELECT,
+        },
+      ),
+    ]);
 
-    const warehouseRows = await db.sequelize.query(
-      `SELECT id, branch_name, branch_id AS warehouse_code, is_default
-         FROM branches
-        WHERE facilityId = :facilityId`,
-      {
-        replacements: { facilityId },
-        type: db.Sequelize.QueryTypes.SELECT,
-      },
-    );
+    const balsMap = new Map();
+    for (const row of balanceRows || []) {
+      const no = String(row.customerNo || "").trim();
+      if (!no) continue;
+      balsMap.set(no, {
+        receivables: Math.max(0, parseFloat(row.receivables) || 0),
+        deposit: Math.max(0, parseFloat(row.deposit) || 0),
+      });
+    }
     const warehouseById = {};
-    for (const row of warehouseRows) {
+    for (const row of warehouseRows || []) {
       warehouseById[String(row.id)] = row;
     }
 
     const results = customers.map((c) => {
       const plain = c.get ? c.get({ plain: true }) : c;
-      const bals = balanceByCustomer[String(plain.customerNo)] || {
+      const bals = balsMap.get(String(plain.customerNo)) || {
         receivables: 0,
         deposit: 0,
       };

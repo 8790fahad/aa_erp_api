@@ -211,7 +211,19 @@ async function fetchGlPlAggregates(
       FROM general_ledger gl
       WHERE gl.facility_id = :facilityId
         AND gl.transaction_date BETWEEN :fromDate AND :toDate
-        AND gl.type != 'opening_balance'
+        AND gl.type NOT IN (
+          'opening_balance',
+          'bank',
+          'payment',
+          'payable',
+          'receivable',
+          'recevable',
+          'deposit',
+          'accrued',
+          'inventory',
+          'goods_in_transit',
+          'git'
+        )
       GROUP BY ${monthGroup}gl.account_code, gl.type, is_cogs_desc
     `,
     {

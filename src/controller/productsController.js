@@ -264,6 +264,60 @@ async function batchUnitCostsFromStoreEntries(
   return costs;
 }
 
+async function loadValuationSnapshots(facilityId, skus) {
+  const map = new Map();
+  const uniqueSkus = [...new Set((skus || []).filter(Boolean).map(String))];
+  if (!facilityId || !uniqueSkus.length || !db.InventoryValuation) return map;
+  const rows = await db.sequelize.query(
+    `SELECT iv.product_id, iv.quantity_on_hand, iv.avg_unit_cost, iv.total_value,
+            iv.valuation_method, iv.updated_at
+     FROM inventory_valuation iv
+     INNER JOIN (
+       SELECT product_id, MAX(id) AS max_id
+       FROM inventory_valuation
+       WHERE facility_id = :facilityId
+         AND product_id IN (:skus)
+       GROUP BY product_id
+     ) latest ON latest.max_id = iv.id`,
+    {
+      replacements: { facilityId, skus: uniqueSkus },
+      type: db.Sequelize.QueryTypes.SELECT,
+    },
+  );
+  for (const row of rows || []) {
+    map.set(String(row.product_id), row);
+  }
+  return map;
+}
+
+async function loadActiveBatchCounts(facilityId, productIds) {
+  const map = new Map();
+  const ids = [...new Set((productIds || []).filter((id) => id != null))];
+  if (!facilityId || !ids.length || !db.InventoryBatch) return map;
+  try {
+    const rows = await db.InventoryBatch.findAll({
+      attributes: [
+        "product_id",
+        [db.sequelize.fn("COUNT", db.sequelize.col("id")), "n"],
+      ],
+      where: {
+        facility_id: facilityId,
+        product_id: { [Op.in]: ids },
+        status: "ACTIVE",
+        quantity_on_hand: { [Op.gt]: 0 },
+      },
+      group: ["product_id"],
+      raw: true,
+    });
+    for (const row of rows || []) {
+      map.set(String(row.product_id), Number(row.n) || 0);
+    }
+  } catch (_) {
+    // inventory_batches may be missing on older databases
+  }
+  return map;
+}
+
 // Get products list with pagination and search
 exports.getProductsList = async (req, res) => {
   try {
@@ -363,86 +417,67 @@ exports.getProductsList = async (req, res) => {
     const valuationMethod = mapValuationMethodKey(business?.inv_ev_m);
 
     const skus = products.map((p) => p.sku).filter(Boolean);
-    const unitCostBySku = await batchUnitCostsFromStoreEntries(
-      facilityId,
-      skus,
-      valuationMethod,
-    );
+    const costSource = String(req.query.costSource || "").toLowerCase();
+    const skipStoreCosts =
+      costSource === "snapshot" || costSource === "table";
+    const skipBatchCounts = skipStoreCosts || businessType === "services";
 
-    // For services business type, we don't need inventory batches
-    // For other business types, we can include batch information
-    const enrichedProducts = await Promise.all(
-      products.map(async (product) => {
-        const plain = product.toJSON();
-        if (businessType === "services") {
-          return {
-            ...plain,
-            quantity_on_hand: 0,
-            avg_unit_cost: 0,
-            valuation_cost: 0,
-            total_value: 0,
-            active_batches: 0,
-          };
-        }
+    const [unitCostBySku, valuationBySku, batchCountByProductId] =
+      await Promise.all([
+        skipStoreCosts || businessType === "services"
+          ? Promise.resolve(new Map())
+          : batchUnitCostsFromStoreEntries(
+              facilityId,
+              skus,
+              valuationMethod,
+            ),
+        loadValuationSnapshots(facilityId, skus),
+        skipBatchCounts
+          ? Promise.resolve(new Map())
+          : loadActiveBatchCounts(
+              facilityId,
+              products.map((p) => p.id),
+            ),
+      ]);
 
-        try {
-          // inventory_valuation.product_id is SKU (see purchase / store flows)
-          const valuation = await db.InventoryValuation.findOne({
-            where: {
-              product_id: product.sku,
-              facility_id: facilityId,
-            },
-            order: [["updated_at", "DESC"]],
-          });
+    const enrichedProducts = products.map((product) => {
+      const plain = product.toJSON();
+      if (businessType === "services") {
+        return {
+          ...plain,
+          quantity_on_hand: 0,
+          avg_unit_cost: 0,
+          valuation_cost: 0,
+          total_value: 0,
+          active_batches: 0,
+        };
+      }
 
-          const batchCount = await db.InventoryBatch.count({
-            where: {
-              product_id: product.id,
-              facility_id: facilityId,
-              status: "ACTIVE",
-              quantity_on_hand: {
-                [db.Sequelize.Op.gt]: 0,
-              },
-            },
-          });
+      const valuation = valuationBySku.get(String(product.sku)) || {};
+      const storeUnitCost = unitCostBySku.get(String(product.sku)) || 0;
+      const tableUnitCost = parseFloat(valuation?.avg_unit_cost || 0) || 0;
+      const masterCost = parseFloat(plain.cost_price || 0) || 0;
+      const valuationCost =
+        storeUnitCost > 0
+          ? storeUnitCost
+          : tableUnitCost > 0
+            ? tableUnitCost
+            : masterCost;
+      const qtyOnHand = parseFloat(valuation?.quantity_on_hand || 0) || 0;
 
-          const storeUnitCost = unitCostBySku.get(String(product.sku)) || 0;
-          const tableUnitCost = parseFloat(valuation?.avg_unit_cost || 0) || 0;
-          const masterCost = parseFloat(plain.cost_price || 0) || 0;
-          const valuationCost =
-            storeUnitCost > 0
-              ? storeUnitCost
-              : tableUnitCost > 0
-                ? tableUnitCost
-                : masterCost;
-
-          return {
-            ...plain,
-            quantity_on_hand: valuation?.quantity_on_hand || 0,
-            avg_unit_cost: valuationCost,
-            valuation_cost: valuationCost,
-            total_value:
-              valuation?.total_value ||
-              valuationCost * (parseFloat(valuation?.quantity_on_hand || 0) || 0),
-            valuation_method:
-              valuation?.valuation_method || valuationMethod || "WAC",
-            active_batches: batchCount,
-          };
-        } catch (error) {
-          const storeUnitCost = unitCostBySku.get(String(product.sku)) || 0;
-          const masterCost = parseFloat(plain.cost_price || 0) || 0;
-          const valuationCost = storeUnitCost > 0 ? storeUnitCost : masterCost;
-          return {
-            ...plain,
-            quantity_on_hand: 0,
-            avg_unit_cost: valuationCost,
-            valuation_cost: valuationCost,
-            total_value: 0,
-            active_batches: 0,
-          };
-        }
-      }),
-    );
+      return {
+        ...plain,
+        quantity_on_hand: qtyOnHand,
+        avg_unit_cost: valuationCost,
+        valuation_cost: valuationCost,
+        total_value:
+          parseFloat(valuation?.total_value || 0) ||
+          valuationCost * qtyOnHand,
+        valuation_method:
+          valuation?.valuation_method || valuationMethod || "WAC",
+        active_batches: batchCountByProductId.get(String(product.id)) || 0,
+      };
+    });
 
     // Calculate additional metrics
     const totalProducts = count;

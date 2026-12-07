@@ -1239,17 +1239,18 @@ const getSupplierBills = async (req, res) => {
 
     if (searchTerm) {
       whereClause +=
-        " AND (i.invoice_ref LIKE :search OR i.ref_number LIKE :search OR COALESCE(se_sup.supplier_number, '') LIKE :search OR COALESCE(s.supplier_name, s_entry.supplier_name, '') LIKE :search OR COALESCE(i.description, '') LIKE :search)";
+        " AND (i.invoice_ref LIKE :search OR i.ref_number LIKE :search OR COALESCE(s.supplier_name, '') LIKE :search OR COALESCE(i.description, '') LIKE :search)";
       replacements.search = `%${searchTerm}%`;
     }
 
     // Optional transaction date range filter
     if (fromDate) {
-      whereClause += " AND DATE(i.transaction_date) >= :fromDate";
+      whereClause += " AND i.transaction_date >= :fromDate";
       replacements.fromDate = fromDate;
     }
     if (toDate) {
-      whereClause += " AND DATE(i.transaction_date) <= :toDate";
+      whereClause +=
+        " AND i.transaction_date < DATE_ADD(:toDate, INTERVAL 1 DAY)";
       replacements.toDate = toDate;
     }
 
@@ -1273,119 +1274,51 @@ const getSupplierBills = async (req, res) => {
           facilityId,
           MAX(NULLIF(supplier_name, '')) AS supplier_name
         FROM suppliersinfo
+        WHERE facilityId = :facilityId
         GROUP BY supplier_number, facilityId
       ) s
         ON s.supplier_number = i.ref_number
         AND s.facilityId = i.facility_id
       LEFT JOIN (
         SELECT
-          ref_no,
-          facilityId,
-          MAX(NULLIF(supplier_number, '')) AS supplier_number
-        FROM (
-          SELECT receiptNo AS ref_no, facilityId, supplier_number
-          FROM supplier_entries
-          WHERE facilityId = :facilityId
-            AND receiptNo IS NOT NULL
-            AND receiptNo != ''
-          UNION ALL
-          SELECT cheque_no AS ref_no, facilityId, supplier_number
-          FROM supplier_entries
-          WHERE facilityId = :facilityId
-            AND cheque_no IS NOT NULL
-            AND cheque_no != ''
-        ) se_ids
-        GROUP BY ref_no, facilityId
-      ) se_sup
-        ON se_sup.ref_no = i.invoice_ref
-        AND se_sup.facilityId = i.facility_id
-      LEFT JOIN (
-        SELECT
-          supplier_number,
-          facilityId,
-          MAX(NULLIF(supplier_name, '')) AS supplier_name
-        FROM suppliersinfo
-        GROUP BY supplier_number, facilityId
-      ) s_entry
-        ON s_entry.supplier_number = se_sup.supplier_number
-        AND s_entry.facilityId = i.facility_id
-      LEFT JOIN (
-        SELECT
-          reference_number AS transaction_ref,
-          facility_id,
+          gl.reference_number AS transaction_ref,
+          gl.facility_id,
           -- Old-style: Dr Payable (type='payment') was created for advance settlement.
           -- New-style: only Cr Advance (type='accrued') is created — no Dr Payable round-trip.
           -- Use payment_dr when it exists (old bills + applyAdvanceToBill), else fall back to accrued_cr.
-          SUM(CASE WHEN type = 'bank' THEN cr ELSE 0 END) +
+          SUM(CASE WHEN gl.type = 'bank' THEN gl.cr ELSE 0 END) +
           CASE
-            WHEN SUM(CASE WHEN type = 'payment' THEN dr ELSE 0 END) > 0
-            THEN SUM(CASE WHEN type = 'payment' THEN dr ELSE 0 END)
-            ELSE SUM(CASE WHEN type = 'accrued' AND cr > 0 THEN cr ELSE 0 END)
+            WHEN SUM(CASE WHEN gl.type = 'payment' THEN gl.dr ELSE 0 END) > 0
+            THEN SUM(CASE WHEN gl.type = 'payment' THEN gl.dr ELSE 0 END)
+            ELSE SUM(CASE WHEN gl.type = 'accrued' AND gl.cr > 0 THEN gl.cr ELSE 0 END)
           END AS total_paid
-        FROM general_ledger
-        WHERE type IN ('bank', 'payment', 'accrued')
-          AND facility_id = :facilityId
-          AND reference_number IS NOT NULL
-          AND reference_number != ''
-        GROUP BY reference_number, facility_id
+        FROM general_ledger gl
+        INNER JOIN invoices inv
+          ON inv.facility_id = gl.facility_id
+         AND inv.invoice_ref = gl.reference_number
+         AND inv.type = 'purchase'
+        WHERE gl.facility_id = :facilityId
+          AND gl.type IN ('bank', 'payment', 'accrued')
+        GROUP BY gl.reference_number, gl.facility_id
       ) payments
         ON payments.transaction_ref = i.invoice_ref
         AND payments.facility_id = i.facility_id
       LEFT JOIN (
         SELECT
-          transaction_ref AS supplier_ref,
-          facility_id,
-          GREATEST(0, -(SUM(cr) - SUM(dr))) AS available_advance
-        FROM general_ledger
-        WHERE type IN ('payable', 'payment', 'accrued')
-          AND facility_id = :facilityId
-          AND transaction_ref IS NOT NULL
-          AND transaction_ref != ''
-        GROUP BY transaction_ref, facility_id
+          gl.transaction_ref AS supplier_ref,
+          gl.facility_id,
+          GREATEST(0, -(SUM(gl.cr) - SUM(gl.dr))) AS available_advance
+        FROM general_ledger gl
+        INNER JOIN invoices inv
+          ON inv.facility_id = gl.facility_id
+         AND inv.ref_number = gl.transaction_ref
+         AND inv.type = 'purchase'
+        WHERE gl.facility_id = :facilityId
+          AND gl.type IN ('payable', 'payment', 'accrued')
+        GROUP BY gl.transaction_ref, gl.facility_id
       ) adv
         ON adv.supplier_ref = i.ref_number
         AND adv.facility_id = i.facility_id
-      LEFT JOIN (
-        SELECT
-          ref_key,
-          facilityId,
-          COALESCE(
-            MAX(CASE
-              WHEN type = 'purchase' AND NULLIF(mode_of_payment, '') IS NOT NULL
-              THEN mode_of_payment
-            END),
-            MAX(NULLIF(mode_of_payment, ''))
-          ) AS mode_of_payment
-        FROM (
-          SELECT receiptNo AS ref_key, facilityId, type, mode_of_payment
-          FROM supplier_entries
-          WHERE facilityId = :facilityId
-            AND receiptNo IS NOT NULL
-            AND receiptNo != ''
-          UNION ALL
-          SELECT link_id AS ref_key, facilityId, type, mode_of_payment
-          FROM supplier_entries
-          WHERE facilityId = :facilityId
-            AND link_id IS NOT NULL
-            AND link_id != ''
-        ) se_src
-        GROUP BY ref_key, facilityId
-      ) se_mode
-        ON se_mode.ref_key = i.invoice_ref
-        AND se_mode.facilityId = i.facility_id
-      LEFT JOIN (
-        SELECT
-          reference_number AS transaction_ref,
-          facility_id,
-          MAX(NULLIF(mode_of_payment, '')) AS mode_of_payment
-        FROM general_ledger
-        WHERE facility_id = :facilityId
-          AND reference_number IS NOT NULL
-          AND reference_number != ''
-        GROUP BY reference_number, facility_id
-      ) gl_mode
-        ON gl_mode.transaction_ref = i.invoice_ref
-        AND gl_mode.facility_id = i.facility_id
       ${whereClause}
     `;
 
@@ -1423,24 +1356,16 @@ const getSupplierBills = async (req, res) => {
       SELECT
         i.invoice_id,
         i.invoice_ref,
-        COALESCE(
-          NULLIF(s.supplier_number, ''),
-          NULLIF(se_sup.supplier_number, ''),
-          i.ref_number
-        ) AS ref_number,
+        COALESCE(NULLIF(s.supplier_number, ''), i.ref_number) AS ref_number,
         i.transaction_date,
         i.due_date,
         i.amount as  amount,
         i.description,
-        COALESCE(s.supplier_name, s_entry.supplier_name, 'Unknown Supplier') AS supplier_name,
+        COALESCE(s.supplier_name, 'Unknown Supplier') AS supplier_name,
         COALESCE(payments.total_paid, 0) AS total_paid,
         (i.amount - COALESCE(payments.total_paid, 0)) AS amount_due,
         COALESCE(adv.available_advance, 0) AS available_advance,
-        COALESCE(
-          NULLIF(se_mode.mode_of_payment, ''),
-          NULLIF(gl_mode.mode_of_payment, ''),
-          'credit'
-        ) AS mode_of_payment,
+        'credit' AS mode_of_payment,
         CASE
           WHEN i.invoice_ref LIKE 'EP-%' OR i.invoice_ref LIKE 'DE/%' THEN 'expense'
           ELSE 'inventory'
@@ -1472,9 +1397,53 @@ const getSupplierBills = async (req, res) => {
       LIMIT :limit OFFSET :offset;
     `;
 
+    const countSelect = `
+      SELECT
+        i.invoice_id,
+        CASE
+          WHEN COALESCE(payments.total_paid, 0) >= i.amount THEN 'Paid'
+          WHEN COALESCE(payments.total_paid, 0) > 0 THEN 'Partially Paid'
+          ELSE 'Unpaid'
+        END AS status
+      FROM invoices i
+      LEFT JOIN (
+        SELECT
+          supplier_number,
+          facilityId,
+          MAX(NULLIF(supplier_name, '')) AS supplier_name
+        FROM suppliersinfo
+        WHERE facilityId = :facilityId
+        GROUP BY supplier_number, facilityId
+      ) s
+        ON s.supplier_number = i.ref_number
+        AND s.facilityId = i.facility_id
+      LEFT JOIN (
+        SELECT
+          gl.reference_number AS transaction_ref,
+          gl.facility_id,
+          SUM(CASE WHEN gl.type = 'bank' THEN gl.cr ELSE 0 END) +
+          CASE
+            WHEN SUM(CASE WHEN gl.type = 'payment' THEN gl.dr ELSE 0 END) > 0
+            THEN SUM(CASE WHEN gl.type = 'payment' THEN gl.dr ELSE 0 END)
+            ELSE SUM(CASE WHEN gl.type = 'accrued' AND gl.cr > 0 THEN gl.cr ELSE 0 END)
+          END AS total_paid
+        FROM general_ledger gl
+        INNER JOIN invoices inv
+          ON inv.facility_id = gl.facility_id
+         AND inv.invoice_ref = gl.reference_number
+         AND inv.type = 'purchase'
+        WHERE gl.facility_id = :facilityId
+          AND gl.type IN ('bank', 'payment', 'accrued')
+        GROUP BY gl.reference_number, gl.facility_id
+      ) payments
+        ON payments.transaction_ref = i.invoice_ref
+        AND payments.facility_id = i.facility_id
+      ${whereClause}
+    `;
+
     const countQuery = useStatusSubquery
       ? `
-      SELECT COUNT(*) AS total FROM (${innerSelect}) AS sub
+      SELECT COUNT(*) AS total FROM (${countSelect}) AS sub
       WHERE ${
         onlyUnpaidBills
           ? `sub.status ${statusInClause}`
@@ -1483,7 +1452,8 @@ const getSupplierBills = async (req, res) => {
     `
       : `
       SELECT COUNT(*) AS total
-      ${baseQuery};
+      FROM invoices i
+      ${whereClause};
     `;
 
     const dataReplacements = {

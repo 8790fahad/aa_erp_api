@@ -1122,6 +1122,9 @@ exports.getBankAccounts = async (req, res) => {
       LEFT JOIN (
         SELECT gl.account_code, SUM(gl.dr) - SUM(gl.cr) AS balance
         FROM general_ledger gl
+        INNER JOIN bank_accounts ba2
+          ON ba2.facility_id = gl.facility_id
+         AND ba2.head = gl.account_code
         WHERE gl.facility_id = :facilityId
         GROUP BY gl.account_code
       ) bal ON bal.account_code = ba.head

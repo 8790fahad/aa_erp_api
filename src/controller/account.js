@@ -21985,92 +21985,72 @@ exports.getExpensesByCategory = async (req, res) => {
       convertDate(from) || moment().subtract(1, "year").format("YYYY-MM-DD");
     const toDate = convertDate(to) || moment().format("YYYY-MM-DD");
 
-    // Query expenses from general_ledger where type = 'expenses'
-    // Group by account_description to show individual expense items
-    const expensesQuery = `
-      SELECT
-        gl.account_code,
-        gl.account_description,
-        gl.transaction_date,
-        gl.dr AS debit,
-        gl.cr AS credit,
-        gl.type AS transaction_type,
-        gl.transaction_description,
-        COALESCE(ac.description, gl.account_description, 'Other Expenses') AS category_name,
-        COALESCE(ac.description, gl.account_description, 'Other') AS account_name
-      FROM general_ledger gl
-      LEFT JOIN account_category ac ON gl.account_code = ac.code AND ac.facility_id = ?
-      WHERE gl.facility_id = ?
-        AND DATE(gl.transaction_date) BETWEEN DATE(?) AND DATE(?)
-        AND gl.type = 'expenses'
-      ORDER BY gl.transaction_date DESC
-    `;
-
-    const expenses = await db.sequelize.query(expensesQuery, {
-      replacements: [facilityId, facilityId, fromDate, toDate],
-      type: QueryTypes.SELECT,
-    });
-
-    // expenses is an array of results
-    const expenseRows = Array.isArray(expenses) ? expenses : [];
-
-    // Group expenses by category
-    const categoryMap = {};
     const colors = [
-      "#3b82f6", // blue
-      "#14b8a6", // teal
-      "#ef4444", // red
-      "#f97316", // orange
-      "#8b5cf6", // purple
-      "#ec4899", // pink
-      "#10b981", // emerald
-      "#f59e0b", // amber
-      "#6366f1", // indigo
-      "#84cc16", // lime
+      "#3b82f6",
+      "#14b8a6",
+      "#ef4444",
+      "#f97316",
+      "#8b5cf6",
+      "#ec4899",
+      "#10b981",
+      "#f59e0b",
+      "#6366f1",
+      "#84cc16",
     ];
-    let colorIndex = 0;
 
-    let totalExpenses = 0;
+    const [categoryRows, totalRows] = await Promise.all([
+      db.sequelize.query(
+        `SELECT
+           COALESCE(ac.description, gl.account_description, 'Other Expenses') AS category_name,
+           MAX(gl.account_code) AS account_code,
+           SUM(gl.dr - gl.cr) AS amount
+         FROM general_ledger gl
+         LEFT JOIN account_category ac
+           ON gl.account_code = ac.code AND ac.facility_id = ?
+         WHERE gl.facility_id = ?
+           AND gl.type = 'expenses'
+           AND gl.transaction_date >= ?
+           AND gl.transaction_date < DATE_ADD(?, INTERVAL 1 DAY)
+         GROUP BY COALESCE(ac.description, gl.account_description, 'Other Expenses')
+         HAVING amount > 0
+         ORDER BY amount DESC
+         LIMIT 10`,
+        {
+          replacements: [facilityId, facilityId, fromDate, toDate],
+          type: QueryTypes.SELECT,
+        },
+      ),
+      db.sequelize.query(
+        `SELECT COALESCE(SUM(gl.dr - gl.cr), 0) AS total
+         FROM general_ledger gl
+         WHERE gl.facility_id = ?
+           AND gl.type = 'expenses'
+           AND gl.transaction_date >= ?
+           AND gl.transaction_date < DATE_ADD(?, INTERVAL 1 DAY)`,
+        {
+          replacements: [facilityId, fromDate, toDate],
+          type: QueryTypes.SELECT,
+        },
+      ),
+    ]);
 
-    expenseRows.forEach((expense) => {
-      const categoryKey =
-        expense.category_name || expense.account_name || "Other Expenses";
-      const amount =
-        parseFloat(expense.debit || 0) - parseFloat(expense.credit || 0);
-
-      // Only count positive expense amounts (debits exceed credits)
-      if (amount > 0) {
-        totalExpenses += amount;
-
-        if (!categoryMap[categoryKey]) {
-          categoryMap[categoryKey] = {
-            name: categoryKey,
-            amount: 0,
-            color: colors[colorIndex % colors.length],
-            code: expense.account_code,
-            transactions: [],
-          };
-          colorIndex++;
-        }
-        categoryMap[categoryKey].amount += amount;
-        categoryMap[categoryKey].transactions.push({
-          date: expense.transaction_date,
-          description: expense.transaction_description,
-          amount: amount,
-        });
-      }
-    });
-
-    // Convert to array and sort by amount
-    const categorizedExpenses = Object.values(categoryMap)
-      .sort((a, b) => b.amount - a.amount)
-      .slice(0, 10); // Top 10 categories
+    const categorizedExpenses = (categoryRows || []).map((row, index) => ({
+      name: row.category_name || "Other Expenses",
+      amount: parseFloat(row.amount || 0),
+      color: colors[index % colors.length],
+      code: row.account_code,
+      transactions: [],
+    }));
+    const totalExpenses = Math.max(
+      0,
+      parseFloat(totalRows?.[0]?.total || 0) || 0,
+    );
 
     return res.status(200).json({
       success: true,
       total: totalExpenses,
       categories: categorizedExpenses,
-      results: expenseRows,
+      results: [],
     });
   } catch (error) {
     console.error("Error fetching expenses by category:", error);

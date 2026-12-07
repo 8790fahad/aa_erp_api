@@ -301,6 +301,8 @@ module.exports = (sequelize, DataTypes) => {
         { fields: ["status"] },
         { fields: ["payment_type"] },
         { fields: ["assigned_cashier_id"] },
+        { fields: ["facility_id", "status", "updated_at"] },
+        { fields: ["facility_id", "status", "created_at"] },
       ],
     },
   );

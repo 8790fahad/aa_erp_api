@@ -121,7 +121,14 @@ async function loadTillPayBills({
       "facilityId = :facilityId",
       "type = 'payment'",
       "cost > 0",
-      "DATE(COALESCE(transaction_date, created_at)) BETWEEN :fromDate AND :toDate",
+      `(
+         (transaction_date IS NOT NULL
+           AND transaction_date >= :fromDate
+           AND transaction_date < DATE_ADD(:toDate, INTERVAL 1 DAY))
+         OR (transaction_date IS NULL
+           AND created_at >= :fromDate
+           AND created_at < DATE_ADD(:toDate, INTERVAL 1 DAY))
+       )`,
     ];
     const replacements = { facilityId, fromDate, toDate };
     if (cashierUserId) {
@@ -289,7 +296,7 @@ async function loadTillCashTransfersOut({
 
     const where = [
       "facilityId = :facilityId",
-      "DATE(`date`) BETWEEN :fromDate AND :toDate",
+      "`date` BETWEEN :fromDate AND :toDate",
       "amount > 0",
       "(status IS NULL OR LOWER(status) IN ('completed', 'posted', 'paid', ''))",
       "LOWER(IFNULL(transaction_type, '')) NOT IN ('cash_to_safe', 'cash_shortage')",
@@ -368,24 +375,26 @@ async function loadTillSpend({
   toDate,
   cashierUserId = null,
 }) {
-  const imprest = await loadTillExpenses({
-    facilityId,
-    fromDate,
-    toDate,
-    cashierUserId,
-  });
-  const payBills = await loadTillPayBills({
-    facilityId,
-    fromDate,
-    toDate,
-    cashierUserId,
-  });
-  const cashTransfers = await loadTillCashTransfersOut({
-    facilityId,
-    fromDate,
-    toDate,
-    cashierUserId,
-  });
+  const [imprest, payBills, cashTransfers] = await Promise.all([
+    loadTillExpenses({
+      facilityId,
+      fromDate,
+      toDate,
+      cashierUserId,
+    }),
+    loadTillPayBills({
+      facilityId,
+      fromDate,
+      toDate,
+      cashierUserId,
+    }),
+    loadTillCashTransfersOut({
+      facilityId,
+      fromDate,
+      toDate,
+      cashierUserId,
+    }),
+  ]);
   return {
     imprest,
     payBills,
