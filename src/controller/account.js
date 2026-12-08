@@ -14157,7 +14157,7 @@ exports.getPurchaseOrderDocuments = async (req, res) => {
       { replacements },
     );
 
-    const results = (rows || []).map((row) => ({
+    const results = (Array.isArray(rows) ? rows : []).map((row) => ({
       ...row,
       url: viewablePoDocumentUrl(
         row.file_path,
@@ -16045,7 +16045,10 @@ exports.getExpenseBill = async (req, res) => {
     );
 
     // Calculate total VAT amount from tax entries
-    const totalVatAmount = taxEntries.reduce((sum, entry) => {
+    const taxList = Array.isArray(taxEntries) ? taxEntries : [];
+    const itemList = Array.isArray(items) ? items : [];
+
+    const totalVatAmount = taxList.reduce((sum, entry) => {
       return sum + parseFloat(entry.cost || 0);
     }, 0);
 
@@ -16064,7 +16067,7 @@ exports.getExpenseBill = async (req, res) => {
       supplier_code: supplier?.supplier_number || null,
       supplier_number: invoice.ref_number,
       supplier_address: supplier?.address || null,
-      items: items.map((item) => ({
+      items: itemList.map((item) => ({
         item_name: item.description || item.product_name || "N/A",
         sku: item.product_sku || "N/A",
         quantity: item.qty_out || item.qty_in || 0,
@@ -16090,7 +16093,7 @@ exports.getExpenseBill = async (req, res) => {
       })),
       total_vat_amount: totalVatAmount,
       vat_policy: vatPolicy,
-      taxes: taxEntries.map((entry) => {
+      taxes: taxList.map((entry) => {
         const inclusiveType =
           entry.tax_inclusive_type || entry.inclusive_type || "exclusive";
         const taxName =

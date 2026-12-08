@@ -32,6 +32,47 @@ function storeZoneForItemType(itemType) {
   return t || "for sales";
 }
 
+function queryRows(rows) {
+  if (Array.isArray(rows)) {
+    if (
+      rows.length === 2 &&
+      Array.isArray(rows[0]) &&
+      rows[1] &&
+      typeof rows[1] === "object" &&
+      !Array.isArray(rows[1])
+    ) {
+      return rows[0];
+    }
+    return rows;
+  }
+  return [];
+}
+
+async function latestPurchaseCosts(facilityId) {
+  const rows = await db.sequelize.query(
+    `SELECT se.product_id AS sku, se.cost_price, se.receive_date
+     FROM store_entries se
+     INNER JOIN (
+       SELECT product_id, MAX(id) AS max_id
+       FROM store_entries
+       WHERE facilityId = :facilityId
+         AND type = 'purchase'
+         AND qty_in > 0
+         AND cost_price > 0
+       GROUP BY product_id
+     ) latest ON latest.max_id = se.id`,
+    {
+      replacements: { facilityId },
+      type: db.Sequelize.QueryTypes.SELECT,
+    },
+  );
+  const bySku = new Map();
+  queryRows(rows).forEach((row) => {
+    bySku.set(String(row.sku || "").trim().toLowerCase(), row);
+  });
+  return bySku;
+}
+
 function mapValuationMethodKey(invEvM) {
   const raw = String(invEvM || "Weighted Average Cost").trim();
   const upper = raw.toUpperCase().replace(/[_-]+/g, " ");
@@ -275,7 +316,7 @@ async function loadValuationSnapshots(facilityId, skus) {
       type: db.Sequelize.QueryTypes.SELECT,
     },
   );
-  for (const row of rows || []) {
+  for (const row of queryRows(rows)) {
     map.set(String(row.product_id), row);
   }
   return map;
@@ -300,7 +341,7 @@ async function loadActiveBatchCounts(facilityId, productIds) {
       group: ["product_id"],
       raw: true,
     });
-    for (const row of rows || []) {
+    for (const row of queryRows(rows)) {
       map.set(String(row.product_id), Number(row.n) || 0);
     }
   } catch (_) {
@@ -620,9 +661,22 @@ exports.getProductByType = async (req, res) => {
       });
     }
 
+    const recentCosts = await latestPurchaseCosts(facilityId);
+    const data = product.map((row) => {
+      const item = row.toJSON ? row.toJSON() : row;
+      const recent = recentCosts.get(
+        String(item.sku || "").trim().toLowerCase(),
+      );
+      return {
+        ...item,
+        last_purchase_cost: recent ? Number(recent.cost_price) : null,
+        last_purchase_date: recent?.receive_date || null,
+      };
+    });
+
     res.status(200).json({
       success: true,
-      data: product,
+      data,
     });
   } catch (error) {
     console.error("Error fetching product:", error);
