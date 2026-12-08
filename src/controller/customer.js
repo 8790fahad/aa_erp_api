@@ -7157,39 +7157,36 @@ exports.applyCustomerAdvanceToInvoices = async (req, res) => {
           );
         }
 
-        const arRows = await db.sequelize.query(
-          `SELECT
-             CASE
-               WHEN ABS(SUM(CASE WHEN LOWER(type) IN ('receivable','recevable') THEN dr - cr ELSE 0 END)) < 0.05
-               THEN 0
-               ELSE GREATEST(
-                 SUM(CASE WHEN LOWER(type) IN ('receivable','recevable') THEN dr - cr ELSE 0 END),
-                 0
-               )
-             END AS ar_outstanding
-           FROM general_ledger
-           WHERE facility_id = :facilityId
-             AND reference_number = :invoiceRef
-             AND LOWER(type) IN ('receivable','recevable')`,
-          {
-            replacements: { facilityId, invoiceRef: invoice_ref },
-            type: db.Sequelize.QueryTypes.SELECT,
-            transaction: t,
-          },
-        );
-        const arOutstanding = Math.max(
-          0,
-          parseFloat(arRows[0]?.ar_outstanding || 0) || 0,
-        );
-        if (arOutstanding <= 0.05) {
-          throw new Error(
-            `No outstanding balance to apply deposit on ${invoice_ref}`,
+        const readArOutstanding = async () => {
+          const arRows = await db.sequelize.query(
+            `SELECT
+               CASE
+                 WHEN ABS(SUM(CASE WHEN LOWER(type) IN ('receivable','recevable') THEN dr - cr ELSE 0 END)) < 0.05
+                 THEN 0
+                 ELSE GREATEST(
+                   SUM(CASE WHEN LOWER(type) IN ('receivable','recevable') THEN dr - cr ELSE 0 END),
+                   0
+                 )
+               END AS ar_outstanding
+             FROM general_ledger
+             WHERE facility_id = :facilityId
+               AND reference_number = :invoiceRef
+               AND LOWER(type) IN ('receivable','recevable')`,
+            {
+              replacements: { facilityId, invoiceRef: invoice_ref },
+              type: db.Sequelize.QueryTypes.SELECT,
+              transaction: t,
+            },
           );
-        }
+          return Math.max(
+            0,
+            parseFloat(arRows[0]?.ar_outstanding || 0) || 0,
+          );
+        };
 
-        let leftover = arOutstanding;
         let wf = null;
         let advanceActiveSale = false;
+        let leftover = 0;
         if (db.SaleWorkflow) {
           wf = await db.SaleWorkflow.findOne({
             where: {
@@ -7204,7 +7201,10 @@ exports.applyCustomerAdvanceToInvoices = async (req, res) => {
             if (["cancelled", "reversed"].includes(wfStatus)) {
               throw new Error("This invoice is already processed.");
             }
-            const { depositSkippedBeforeLedger } = require("./saleWorkflow");
+            const {
+              depositSkippedBeforeLedger,
+              flushPendingSaleLedger,
+            } = require("./saleWorkflow");
             const depositStillOpen = depositSkippedBeforeLedger(wf);
             const postPaymentStatuses = [
               "payment_confirmed",
@@ -7216,23 +7216,29 @@ exports.applyCustomerAdvanceToInvoices = async (req, res) => {
               "goods_released",
               "completed",
             ];
-            // Active sale (still collecting): use workflow leftover.
-            // Already completed/separated with open A/R: allow settle from deposit.
-            if (depositStillOpen) {
+            // Active Verification Points sale (incl. Apply Deposit awaiting
+            // payment): ledger may still be queued — flush before reading A/R.
+            if (depositStillOpen || !postPaymentStatuses.includes(wfStatus)) {
               advanceActiveSale = true;
-              wf.status = "awaiting_payment";
-              leftover = Math.min(arOutstanding, leftoverAfterCollections(wf));
-            } else if (!postPaymentStatuses.includes(wfStatus)) {
-              advanceActiveSale = true;
-              leftover = Math.min(arOutstanding, leftoverAfterCollections(wf));
+              if (depositStillOpen) {
+                wf.status = "awaiting_payment";
+              }
+              await flushPendingSaleLedger(wf, t);
+              const arAfterFlush = await readArOutstanding();
+              const wfLeftover = leftoverAfterCollections(wf);
+              leftover = Math.max(arAfterFlush, wfLeftover);
             } else {
-              leftover = arOutstanding;
+              leftover = await readArOutstanding();
             }
           }
         }
-        if (wf && advanceActiveSale) {
-          const { flushPendingSaleLedger } = require("./saleWorkflow");
-          await flushPendingSaleLedger(wf, t);
+        if (!wf) {
+          leftover = await readArOutstanding();
+        }
+        if (leftover <= 0.05) {
+          throw new Error(
+            `No outstanding balance to apply deposit on ${invoice_ref}`,
+          );
         }
         const applyAmt = Math.min(amount, remainingPool, leftover);
         if (applyAmt <= 0.05) {
@@ -7243,19 +7249,32 @@ exports.applyCustomerAdvanceToInvoices = async (req, res) => {
           );
         }
 
+        const payeeSafe = String(customerName || customer_no || "").slice(0, 50);
+        const depositSubhead = String(
+          depositAccount.parent_code ?? depositAccount.subhead ?? "0",
+        );
+        const receivableSubhead = String(
+          receivableAccount.subhead ??
+            receivableAccount.parent_code ??
+            "0",
+        );
+
         // DR deposit liability (consume advance)
         await GeneralLedger.create(
           {
             transaction_date: transactionDate,
             account_code: depositAccount.code,
-            account_subhead: depositAccount.parent_code || 0,
+            account_subhead: depositSubhead,
             dr: applyAmt,
             cr: 0,
             account_description: depositAccount.description,
-            transaction_description: `${descBase} — ${invoice_ref}`,
+            transaction_description: `${descBase} — ${invoice_ref}`.slice(0, 500),
             reference_number: invoice_ref,
-            purpose_of_payment: `Apply customer advance — ${invoice_ref}`,
-            payee: customerName,
+            purpose_of_payment: `Apply customer advance — ${invoice_ref}`.slice(
+              0,
+              150,
+            ),
+            payee: payeeSafe,
             created_by: userId,
             facility_id: facilityId,
             status: "posted",
@@ -7270,17 +7289,17 @@ exports.applyCustomerAdvanceToInvoices = async (req, res) => {
           {
             transaction_date: transactionDate,
             account_code: receivableAccount.code,
-            account_subhead:
-              receivableAccount.subhead ||
-              receivableAccount.parent_code ||
-              0,
+            account_subhead: receivableSubhead,
             dr: 0,
             cr: applyAmt,
             account_description: receivableAccount.description,
-            transaction_description: `${descBase} — ${invoice_ref}`,
+            transaction_description: `${descBase} — ${invoice_ref}`.slice(0, 500),
             reference_number: invoice_ref,
-            purpose_of_payment: `Apply customer advance — ${invoice_ref}`,
-            payee: customerName,
+            purpose_of_payment: `Apply customer advance — ${invoice_ref}`.slice(
+              0,
+              150,
+            ),
+            payee: payeeSafe,
             created_by: userId,
             facility_id: facilityId,
             status: "posted",
@@ -7293,18 +7312,17 @@ exports.applyCustomerAdvanceToInvoices = async (req, res) => {
         await CustomerEntry.create(
           {
             customerNo: customer_no,
-            description: `Advance applied — ${invoice_ref}`,
+            description: `Advance applied — ${invoice_ref}`.slice(0, 255),
             qty_in: 0,
             qty_out: 0,
             cost: applyAmt,
-            amount_paid: applyAmt,
             facilityId,
             mode_of_payment: "ADVANCE",
             link_id: invoice_ref,
             type: "deposit",
             receiptNo: referenceNumber,
             bank_account_id: null,
-            created_by: userId,
+            created_by: String(userId || "").slice(0, 50) || "system",
             created_at: new Date(),
           },
           { transaction: t },
@@ -7413,12 +7431,16 @@ exports.applyCustomerAdvanceToInvoices = async (req, res) => {
   } catch (error) {
     console.error("applyCustomerAdvanceToInvoices:", error);
     const msg = String(error?.message || "");
-    if (/leftover|Invoice mismatch|already processed/i.test(msg)) {
+    if (
+      /leftover|Invoice mismatch|already processed|outstanding balance|not found for this customer|exceeds available advance|Deposit cannot exceed/i.test(
+        msg,
+      )
+    ) {
       return res.status(400).json({ success: false, error: msg });
     }
     return res.status(500).json({
       success: false,
-      error: "Failed to apply customer advance",
+      error: msg || "Failed to apply customer advance",
       details:
         process.env.NODE_ENV === "development" ? error.message : undefined,
     });

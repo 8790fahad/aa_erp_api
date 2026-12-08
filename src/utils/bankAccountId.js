@@ -50,14 +50,35 @@ function sanitizeBankAccountIdInstance(instance) {
   }
 }
 
+function sanitizeBankAccountIdAttributes(attributes) {
+  if (!attributes || typeof attributes !== "object") return;
+  if (!Object.prototype.hasOwnProperty.call(attributes, "bank_account_id")) {
+    return;
+  }
+  const n = toBankAccountId(attributes.bank_account_id);
+  if (n == null) {
+    // Keep column out of the SET clause when clearing empty string → null
+    // would otherwise send '' and break INT columns under strict mode.
+    attributes.bank_account_id = null;
+  } else {
+    attributes.bank_account_id = n;
+  }
+}
+
 function attachBankAccountIdHooks(model) {
   if (!model || typeof model.addHook !== "function") return model;
-  const bulk = (rows) => (rows || []).forEach(sanitizeBankAccountIdInstance);
   model.addHook("beforeValidate", sanitizeBankAccountIdInstance);
   model.addHook("beforeCreate", sanitizeBankAccountIdInstance);
   model.addHook("beforeUpdate", sanitizeBankAccountIdInstance);
-  model.addHook("beforeBulkCreate", bulk);
-  model.addHook("beforeBulkUpdate", bulk);
+  // beforeBulkCreate receives an array of instances.
+  model.addHook("beforeBulkCreate", (rows) => {
+    const list = Array.isArray(rows) ? rows : [];
+    list.forEach(sanitizeBankAccountIdInstance);
+  });
+  // beforeBulkUpdate receives options only (not instances).
+  model.addHook("beforeBulkUpdate", (options) => {
+    sanitizeBankAccountIdAttributes(options?.attributes);
+  });
   return model;
 }
 
@@ -66,4 +87,5 @@ module.exports = {
   bankAccountIdField,
   attachBankAccountIdHooks,
   sanitizeBankAccountIdInstance,
+  sanitizeBankAccountIdAttributes,
 };
