@@ -6290,7 +6290,8 @@ exports.listWarehouseRequests = async (req, res) => {
         }
       }
 
-      if (!packs.length && !workflow) {
+      // While typing, a prefix may belong to a different, longer invoice.
+      if (!packs.length && !workflow && req.query.exactOnly !== "1") {
         const prefix = invoiceNumberPrefix(lookupCode);
         if (prefix && db.SaleWorkflow) {
           const matches = await db.SaleWorkflow.findAll({
