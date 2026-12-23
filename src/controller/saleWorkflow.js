@@ -1778,14 +1778,19 @@ function collectorBlockedBySeparator(history, userId) {
   return separatorIdsFromHistory(history).some((id) => sameActorId(id, uid));
 }
 
-function withCollectorDuty(pack, workflow, userId) {
+function withCollectorDuty(pack, workflow, userId, canCollect = true) {
   const history = workflow?.history;
-  const blocked = collectorBlockedBySeparator(history, userId);
+  const separatorBlocked = collectorBlockedBySeparator(history, userId);
+  const blocked = separatorBlocked || !canCollect;
   return {
     ...pack,
     separated_by: separatorIdsFromHistory(history)[0] || null,
     collector_blocked: blocked,
-    collector_block_reason: blocked ? SEPARATOR_CANNOT_COLLECT_MESSAGE : null,
+    collector_block_reason: blocked
+      ? separatorBlocked
+        ? SEPARATOR_CANNOT_COLLECT_MESSAGE
+        : "Warehouse goods must be collected by warehouse staff assigned to that store."
+      : null,
   };
 }
 
@@ -5474,6 +5479,22 @@ async function releaseSaleToWarehouse(row, { updated_by, note, transaction }) {
   const parkedOnModeSwitch =
     row.status === "awaiting_payment_mode_approval" &&
     isSeparationQueueStatus(pendingMode?.previous_status);
+  if (WAREHOUSE_VISIBLE_STATUSES.has(String(row.status || ""))) {
+    const fulfillments = db.SaleFulfillment
+      ? await db.SaleFulfillment.findAll({
+          where: { facility_id: facilityId, sale_code: saleCode },
+          include: [{ model: db.SaleFulfillmentLine, as: "lines" }],
+          transaction,
+        })
+      : [];
+    return {
+      ok: true,
+      alreadyReleased: true,
+      row,
+      fulfillments,
+      branchCount: fulfillments.length,
+    };
+  }
   if (
     !SEPARATION_QUEUE_STATUSES.includes(row.status) &&
     !parkedOnModeSwitch
@@ -5678,7 +5699,9 @@ exports.completeSeparation = async (req, res) => {
 
     await transaction.commit();
 
-    fireSaleWorkflowMail(released.row, updated_by);
+    if (!released.alreadyReleased) {
+      fireSaleWorkflowMail(released.row, updated_by);
+    }
 
     const enriched = await enrichFulfillments(released.fulfillments);
     const branchCount = released.branchCount;
@@ -5716,7 +5739,7 @@ const WAREHOUSE_COLLECT_PRIVILEGES = [
 ];
 const WAREHOUSE_HISTORY_PRIVILEGE = "Warehouse Collection History";
 const COLLECT_PRIVILEGE_MESSAGE =
-  "You do not have Warehouse Collection permission.";
+  "Warehouse goods must be collected by warehouse staff assigned to that store.";
 
 function parseFuncList(value) {
   if (Array.isArray(value)) {
@@ -5775,12 +5798,64 @@ async function userCanReprintGoodsIssue(facilityId, userId) {
   ]);
 }
 
-async function userCanCollectWarehouse(facilityId, userId) {
-  return userHasMembershipPrivileges(
-    facilityId,
-    userId,
-    WAREHOUSE_COLLECT_PRIVILEGES,
+const OFFICE_COLLECT_ROLES = new Set([
+  "c.e.o",
+  "ceo",
+  "admin",
+  "administrator",
+  "super administrator",
+]);
+
+function isOfficeCollectRole(role) {
+  return OFFICE_COLLECT_ROLES.has(
+    String(role || "")
+      .trim()
+      .toLowerCase(),
   );
+}
+
+async function userCanCollectWarehouse(facilityId, userId) {
+  const uid = String(userId || "").trim();
+  if (!facilityId || !uid) return false;
+  try {
+    const bizRows = await db.sequelize.query(
+      `SELECT business_admin FROM business WHERE id = :facilityId LIMIT 1`,
+      {
+        replacements: { facilityId },
+        type: db.sequelize.QueryTypes.SELECT,
+      },
+    );
+    // Office / owner accounts may view warehouse work, but collection
+    // must be marked by the warehouse staff who issued the goods.
+    if (String(bizRows[0]?.business_admin || "") === uid) return false;
+
+    const userRows = await db.sequelize.query(
+      `SELECT role FROM users WHERE id = :userId LIMIT 1`,
+      {
+        replacements: { userId: uid },
+        type: db.sequelize.QueryTypes.SELECT,
+      },
+    );
+    if (isOfficeCollectRole(userRows[0]?.role)) return false;
+
+    const memRows = await db.sequelize.query(
+      `SELECT functionalities, role
+       FROM membership
+       WHERE business_id = :facilityId
+         AND user_id = :userId
+       LIMIT 1`,
+      {
+        replacements: { facilityId, userId: uid },
+        type: db.sequelize.QueryTypes.SELECT,
+      },
+    );
+    if (isOfficeCollectRole(memRows[0]?.role)) return false;
+    const funcs = parseFuncList(memRows[0]?.functionalities);
+    return WAREHOUSE_COLLECT_PRIVILEGES.some((key) => funcs.includes(key));
+  } catch (err) {
+    console.warn("userCanCollectWarehouse:", err.message);
+    return false;
+  }
 }
 
 async function userCanViewWarehouseRequests(facilityId, userId) {
@@ -5854,11 +5929,13 @@ exports.recordDocumentPrint = async (req, res) => {
         });
       }
     }
-    if (!released?.ok) {
+    if (!released?.ok || released.alreadyReleased) {
       await persistLockedWorkflow(row, transaction);
     }
     await transaction.commit();
-    if (released?.ok) fireSaleWorkflowMail(released.row, actor);
+    if (released?.ok && !released.alreadyReleased) {
+      fireSaleWorkflowMail(released.row, actor);
+    }
     const saved = normalizeHistory((released?.row || row).history);
     const invoicePrintCount = saved.filter(
       (entry) => entry?.print_document === "invoice",
@@ -5998,8 +6075,8 @@ exports.markFulfillmentCollected = async (req, res) => {
 
     const row = await db.SaleFulfillment.findOne({
       where,
-      include: [{ model: db.SaleFulfillmentLine, as: "lines" }],
       transaction,
+      lock: transaction.LOCK.UPDATE,
     });
     if (!row) {
       await transaction.rollback();
@@ -6008,16 +6085,21 @@ exports.markFulfillmentCollected = async (req, res) => {
         message: "Fulfillment pack not found",
       });
     }
+    row.lines = await db.SaleFulfillmentLine.findAll({
+      where: { fulfillment_id: row.id },
+      transaction,
+    });
 
     const assigned = await assignedWarehouseIds(collectorId, facilityId);
     if (
-      assigned.length &&
+      !assigned.length ||
       !assigned.includes(parseInt(row.branch_id, 10))
     ) {
       await transaction.rollback();
       return res.status(403).json({
         success: false,
-        message: "You do not have access to this warehouse",
+        message:
+          "You can collect only invoices for a warehouse assigned to you",
       });
     }
 
@@ -6149,6 +6231,7 @@ exports.listWarehouseRequests = async (req, res) => {
         message: COLLECT_PRIVILEGE_MESSAGE,
       });
     }
+    const canCollect = await userCanCollectWarehouse(facilityId, actorId);
     const scopedBranchIds = await warehouseScopeBranchIds({
       facilityId,
       userId: actorId,
@@ -6397,6 +6480,7 @@ exports.listWarehouseRequests = async (req, res) => {
             { ...pack, workflow: workflowView },
             plain,
             actorId,
+            canCollect,
           ),
         ),
         count: enriched.length,
@@ -6498,7 +6582,7 @@ exports.listWarehouseRequests = async (req, res) => {
 
     const results = enriched.map((p) => {
       const workflow = wfByCode.get(p.sale_code) || null;
-      return withCollectorDuty({ ...p, workflow }, workflow, actorId);
+      return withCollectorDuty({ ...p, workflow }, workflow, actorId, canCollect);
     });
 
     return res.json({
