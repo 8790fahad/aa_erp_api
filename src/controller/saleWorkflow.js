@@ -5806,6 +5806,9 @@ const OFFICE_COLLECT_ROLES = new Set([
   "super administrator",
 ]);
 
+// Ashiru Ali Mohammed (C.E.O) keeps warehouse collection on his own login.
+const OFFICE_COLLECT_OVERRIDE_USER_IDS = new Set(["USER-73"]);
+
 function isOfficeCollectRole(role) {
   return OFFICE_COLLECT_ROLES.has(
     String(role || "")
@@ -5814,10 +5817,15 @@ function isOfficeCollectRole(role) {
   );
 }
 
+function isOfficeCollectOverride(userId) {
+  return OFFICE_COLLECT_OVERRIDE_USER_IDS.has(String(userId || "").trim());
+}
+
 async function userCanCollectWarehouse(facilityId, userId) {
   const uid = String(userId || "").trim();
   if (!facilityId || !uid) return false;
   try {
+    const officeOverride = isOfficeCollectOverride(uid);
     const bizRows = await db.sequelize.query(
       `SELECT business_admin FROM business WHERE id = :facilityId LIMIT 1`,
       {
@@ -5827,7 +5835,12 @@ async function userCanCollectWarehouse(facilityId, userId) {
     );
     // Office / owner accounts may view warehouse work, but collection
     // must be marked by the warehouse staff who issued the goods.
-    if (String(bizRows[0]?.business_admin || "") === uid) return false;
+    if (
+      !officeOverride &&
+      String(bizRows[0]?.business_admin || "") === uid
+    ) {
+      return false;
+    }
 
     const userRows = await db.sequelize.query(
       `SELECT role FROM users WHERE id = :userId LIMIT 1`,
@@ -5836,7 +5849,7 @@ async function userCanCollectWarehouse(facilityId, userId) {
         type: db.sequelize.QueryTypes.SELECT,
       },
     );
-    if (isOfficeCollectRole(userRows[0]?.role)) return false;
+    if (!officeOverride && isOfficeCollectRole(userRows[0]?.role)) return false;
 
     const memRows = await db.sequelize.query(
       `SELECT functionalities, role
@@ -5849,7 +5862,7 @@ async function userCanCollectWarehouse(facilityId, userId) {
         type: db.sequelize.QueryTypes.SELECT,
       },
     );
-    if (isOfficeCollectRole(memRows[0]?.role)) return false;
+    if (!officeOverride && isOfficeCollectRole(memRows[0]?.role)) return false;
     const funcs = parseFuncList(memRows[0]?.functionalities);
     return WAREHOUSE_COLLECT_PRIVILEGES.some((key) => funcs.includes(key));
   } catch (err) {
