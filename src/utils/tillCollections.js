@@ -33,6 +33,306 @@ function classifyCollectionMode(mode) {
   return null;
 }
 
+/**
+ * POS channel accounts are card even when the receipt was saved as bank transfer.
+ * posAccountIds is a Set of bank_accounts.id values.
+ */
+function classifyCollectionEntry(mode, bankAccountId, posAccountIds) {
+  const bankId = String(bankAccountId == null ? "" : bankAccountId).trim();
+  if (bankId && posAccountIds && posAccountIds.has(bankId)) return "card";
+  return classifyCollectionMode(mode);
+}
+
+function invoiceRefsFromText(text) {
+  const found = String(text || "").match(/INV-\d+/gi) || [];
+  return [...new Set(found.map((value) => value.toUpperCase()))];
+}
+
+const classificationCache = new Map();
+
+function readClassificationCache(key) {
+  const hit = classificationCache.get(key);
+  if (!hit) return null;
+  if (Date.now() - hit.at > 2500) {
+    classificationCache.delete(key);
+    return null;
+  }
+  return hit.value;
+}
+
+function writeClassificationCache(key, value) {
+  classificationCache.set(key, { at: Date.now(), value });
+  return value;
+}
+
+async function loadPosTillAccounts(facilityId) {
+  const empty = { ids: new Set(), heads: new Set() };
+  if (!facilityId) return empty;
+  const cacheKey = `pos:${facilityId}`;
+  const cached = readClassificationCache(cacheKey);
+  if (cached) return cached;
+  try {
+    const rows = await db.sequelize.query(
+      `SELECT id, head
+         FROM bank_accounts
+        WHERE facility_id = :facilityId
+          AND LOWER(IFNULL(channel, '')) = 'pos'`,
+      {
+        replacements: { facilityId: String(facilityId) },
+        type: db.Sequelize.QueryTypes.SELECT,
+      },
+    );
+    const ids = new Set();
+    const heads = new Set();
+    for (const row of rows || []) {
+      const id = String(row.id == null ? "" : row.id).trim();
+      const head = String(row.head || "").trim();
+      if (id) ids.add(id);
+      if (head) heads.add(head);
+    }
+    return writeClassificationCache(cacheKey, { ids, heads });
+  } catch (err) {
+    console.warn("loadPosTillAccounts:", err.message);
+    return empty;
+  }
+}
+
+async function loadTillCashAccountCodes(facilityId) {
+  const codes = new Set(["112199"]);
+  if (!facilityId) return codes;
+  try {
+    const biz = await db.sequelize.query(
+      `SELECT recon_cash_account_code
+         FROM business
+        WHERE id = :facilityId
+        LIMIT 1`,
+      {
+        replacements: { facilityId: String(facilityId) },
+        type: db.Sequelize.QueryTypes.SELECT,
+      },
+    );
+    const code = String(biz?.[0]?.recon_cash_account_code || "").trim();
+    if (code) codes.add(code);
+  } catch (_) {
+    // column may be missing on older DBs
+  }
+  try {
+    const cashHeads = await db.sequelize.query(
+      `SELECT code, description
+         FROM account_category
+        WHERE facility_id = :facilityId
+          AND (
+            LOWER(IFNULL(description, '')) LIKE '%cash on hand%'
+            OR code IN ('112199', '112200')
+          )`,
+      {
+        replacements: { facilityId: String(facilityId) },
+        type: db.Sequelize.QueryTypes.SELECT,
+      },
+    );
+    for (const row of cashHeads || []) {
+      const code = String(row.code || "").trim();
+      const description = String(row.description || "").toLowerCase();
+      if (!code) continue;
+      if (description.includes("holding") || description.includes("safe")) continue;
+      codes.add(code);
+    }
+  } catch (_) {
+    // ignore
+  }
+  return codes;
+}
+
+/**
+ * Approved journals that credit till cash and debit a POS account, matched to
+ * the original cash collection by invoice. The cash line date can differ from
+ * the collection date, so the adjustment follows the collection.
+ * Returns Map<entry_id, amount moved from cash to card>.
+ */
+async function loadCashToPosReclass({
+  facilityId,
+  fromDate,
+  toDate,
+  branchId = 0,
+}) {
+  const reclass = new Map();
+  if (!facilityId || !fromDate || !toDate) return reclass;
+  const bid = Number(branchId) > 0 ? Number(branchId) : 0;
+  const cacheKey = `reclass:${facilityId}:${fromDate}:${toDate}:${bid}`;
+  const cached = readClassificationCache(cacheKey);
+  if (cached) return cached;
+
+  try {
+    const [posAccounts, cashCodes] = await Promise.all([
+      loadPosTillAccounts(facilityId),
+      loadTillCashAccountCodes(facilityId),
+    ]);
+    if (!posAccounts.heads.size || !cashCodes.size) {
+      return writeClassificationCache(cacheKey, reclass);
+    }
+
+    const journalRows = await db.sequelize.query(
+      `SELECT
+         d.transaction_ref,
+         d.reference_number,
+         d.description,
+         d.notes,
+         l.account_code,
+         l.debit,
+         l.credit,
+         l.line_description
+       FROM aa_journal_drafts d
+       INNER JOIN aa_journal_draft_lines l
+         ON l.transaction_ref = d.transaction_ref
+        AND l.facility_id = d.facility_id
+       WHERE d.facility_id = :facilityId
+         AND LOWER(IFNULL(d.status, '')) = 'approved'`,
+      {
+        replacements: { facilityId: String(facilityId) },
+        type: db.Sequelize.QueryTypes.SELECT,
+      },
+    );
+
+    const journals = new Map();
+    for (const row of journalRows || []) {
+      const ref = String(row.transaction_ref || "").trim();
+      if (!ref) continue;
+      if (!journals.has(ref)) {
+        journals.set(ref, {
+          reference_number: row.reference_number,
+          description: row.description,
+          notes: row.notes,
+          cashCredit: 0,
+          posDebit: 0,
+          invoices: new Set(),
+        });
+      }
+      const journal = journals.get(ref);
+      const account = String(row.account_code || "").trim();
+      if (cashCodes.has(account)) journal.cashCredit += money(row.credit);
+      if (posAccounts.heads.has(account)) journal.posDebit += money(row.debit);
+      for (const inv of invoiceRefsFromText(
+        `${row.description || ""} ${row.notes || ""} ${row.line_description || ""}`,
+      )) {
+        journal.invoices.add(inv);
+      }
+    }
+
+    const corrections = [];
+    for (const journal of journals.values()) {
+      const amount = money(Math.min(journal.cashCredit, journal.posDebit));
+      if (amount <= 0 || !journal.invoices.size) continue;
+      corrections.push({
+        amount,
+        invoices: [...journal.invoices],
+        reference_number: journal.reference_number,
+      });
+    }
+    if (!corrections.length) return writeClassificationCache(cacheKey, reclass);
+
+    const depositRows = await db.sequelize.query(
+      `SELECT
+         ce.entry_id,
+         ce.created_by,
+         ce.cost,
+         ce.mode_of_payment,
+         ce.bank_account_id,
+         ce.receiptNo,
+         ce.link_id,
+         ce.created_at
+       FROM customer_entries ce
+       WHERE ce.facilityId = :facilityId
+         AND ce.type = 'deposit'
+         AND ce.cost > 0
+         AND ce.created_at >= :fromDate
+         AND ce.created_at < DATE_ADD(:toDate, INTERVAL 1 DAY)
+         AND (:branchId = 0 OR ce.branch_id = :branchId)
+         AND ${COLLECTION_ENTRY_FILTER.replace(/\n/g, " ")}
+       ORDER BY ce.created_at ASC, ce.entry_id ASC`,
+      {
+        replacements: {
+          facilityId: String(facilityId),
+          fromDate,
+          toDate,
+          branchId: bid,
+        },
+        type: db.Sequelize.QueryTypes.SELECT,
+      },
+    );
+
+    const cashDeposits = [];
+    for (const row of depositRows || []) {
+      const side = classifyCollectionEntry(
+        row.mode_of_payment,
+        row.bank_account_id,
+        posAccounts.ids,
+      );
+      if (side !== "cash") continue;
+      const invoices = new Set([
+        ...invoiceRefsFromText(row.link_id),
+        ...invoiceRefsFromText(row.receiptNo),
+      ]);
+      if (!invoices.size) continue;
+      cashDeposits.push({
+        entry_id: String(row.entry_id),
+        cashier_user_id: String(row.created_by || "").trim(),
+        amount: money(row.cost),
+        remaining: money(row.cost),
+        invoices,
+      });
+    }
+
+    for (const correction of corrections) {
+      let left = correction.amount;
+      const candidates = cashDeposits.filter((deposit) =>
+        correction.invoices.some((inv) => deposit.invoices.has(inv)),
+      );
+      const exact = candidates.filter(
+        (deposit) =>
+          deposit.remaining > 0 && Math.abs(deposit.remaining - left) < 0.009,
+      );
+      const ordered = exact.length === 1 ? exact : candidates;
+      for (const deposit of ordered) {
+        if (left <= 0) break;
+        if (deposit.remaining <= 0) continue;
+        const take = money(Math.min(deposit.remaining, left));
+        if (take <= 0) continue;
+        deposit.remaining = money(deposit.remaining - take);
+        left = money(left - take);
+        reclass.set(
+          deposit.entry_id,
+          money((reclass.get(deposit.entry_id) || 0) + take),
+        );
+      }
+    }
+    return writeClassificationCache(cacheKey, reclass);
+  } catch (err) {
+    console.warn("loadCashToPosReclass:", err.message);
+    return reclass;
+  }
+}
+
+/** Split one collection into cash / card / transfer after POS and journal rules. */
+function collectionSideAmounts(row, posAccountIds, reclassMap) {
+  const amount = money(row?.cost ?? row?.amount);
+  const side = classifyCollectionEntry(
+    row?.mode_of_payment,
+    row?.bank_account_id,
+    posAccountIds,
+  );
+  const entryId = String(row?.entry_id == null ? "" : row.entry_id);
+  const moved =
+    side === "cash" ? money(reclassMap?.get(entryId) || 0) : 0;
+  const cashMoved = money(Math.min(amount, moved));
+  return {
+    side,
+    cash: side === "cash" ? money(amount - cashMoved) : 0,
+    card: side === "card" ? amount : cashMoved,
+    transfer: side === "transfer" ? amount : 0,
+    reclassed: cashMoved,
+  };
+}
+
 function classifyTillExpense(mode, paymentMeta) {
   const meta = parseMeta(paymentMeta);
   const tagged = String(meta.till_mode || "").toLowerCase().trim();
@@ -518,28 +818,36 @@ async function loadUserCollectedCash({
 }) {
   if (!facilityId || !fromDate || !toDate || !cashierUserId) return 0;
   try {
-    const rows = await db.sequelize.query(
-      `SELECT COALESCE(SUM(ce.cost), 0) AS total
-         FROM customer_entries ce
-        WHERE ce.facilityId = :facilityId
-          AND ce.type = 'deposit'
-          AND ce.cost > 0
-          AND ce.created_by = :cashierUserId
-          AND ce.created_at >= :fromDate
-          AND ce.created_at < DATE_ADD(:toDate, INTERVAL 1 DAY)
-          AND LOWER(TRIM(ce.mode_of_payment)) = 'cash'
-          AND ${COLLECTION_ENTRY_FILTER.replace(/\n/g, " ")}`,
-      {
-        replacements: {
-          facilityId: String(facilityId),
-          cashierUserId: String(cashierUserId),
-          fromDate,
-          toDate,
+    const [rows, posAccounts, reclassMap] = await Promise.all([
+      db.sequelize.query(
+        `SELECT ce.entry_id, ce.cost, ce.mode_of_payment, ce.bank_account_id
+           FROM customer_entries ce
+          WHERE ce.facilityId = :facilityId
+            AND ce.type = 'deposit'
+            AND ce.cost > 0
+            AND ce.created_by = :cashierUserId
+            AND ce.created_at >= :fromDate
+            AND ce.created_at < DATE_ADD(:toDate, INTERVAL 1 DAY)
+            AND LOWER(TRIM(ce.mode_of_payment)) = 'cash'
+            AND ${COLLECTION_ENTRY_FILTER.replace(/\n/g, " ")}`,
+        {
+          replacements: {
+            facilityId: String(facilityId),
+            cashierUserId: String(cashierUserId),
+            fromDate,
+            toDate,
+          },
+          type: db.Sequelize.QueryTypes.SELECT,
         },
-        type: db.Sequelize.QueryTypes.SELECT,
-      },
-    );
-    return money(rows?.[0]?.total);
+      ),
+      loadPosTillAccounts(facilityId),
+      loadCashToPosReclass({ facilityId, fromDate, toDate }),
+    ]);
+    let total = 0;
+    for (const row of rows || []) {
+      total += collectionSideAmounts(row, posAccounts.ids, reclassMap).cash;
+    }
+    return money(total);
   } catch (err) {
     console.warn("loadUserCollectedCash:", err.message);
     return 0;
@@ -665,7 +973,11 @@ async function loadTillSpend({
 module.exports = {
   money,
   classifyCollectionMode,
+  classifyCollectionEntry,
   classifyTillExpense,
+  loadPosTillAccounts,
+  loadCashToPosReclass,
+  collectionSideAmounts,
   loadTillExpenses,
   loadTillPayBills,
   loadTillCashTransfersOut,

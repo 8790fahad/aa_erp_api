@@ -1,9 +1,11 @@
 const db = require("../models");
 const {
   money,
-  classifyCollectionMode,
   loadTillSpend,
   loadTillUserTransfers,
+  loadPosTillAccounts,
+  loadCashToPosReclass,
+  collectionSideAmounts,
 } = require("../utils/tillCollections");
 const { getAndUpdateNumber } = require("../services/numberGen");
 
@@ -19,10 +21,6 @@ const COLLECTION_ENTRY_FILTER = `
     OR ce.description LIKE '%Verification Points advance%'
   )
 `;
-
-function classifyMode(mode) {
-  return classifyCollectionMode(mode);
-}
 
 function normalizeBranchId(branchId) {
   if (branchId == null || branchId === "" || branchId === "all") return 0;
@@ -129,24 +127,34 @@ async function loadExpectedByCashier(facilityId, reconDate, branchId) {
     branchId: normalizeBranchId(branchId),
   };
 
-  const rows = await db.sequelize.query(
-    `SELECT
-       ce.created_by AS cashier_user_id,
-       LOWER(TRIM(ce.mode_of_payment)) AS mode_of_payment,
-       SUM(ce.cost) AS total
-     FROM customer_entries ce
-     WHERE ce.facilityId = :facilityId
-       AND ce.type = 'deposit'
-       AND ce.cost > 0
-       AND DATE(ce.created_at) = :reconDate
-       AND ${COLLECTION_ENTRY_FILTER.replace(/\n/g, " ")}
-       ${branchClause()}
-     GROUP BY ce.created_by, LOWER(TRIM(ce.mode_of_payment))`,
-    {
-      replacements,
-      type: db.Sequelize.QueryTypes.SELECT,
-    },
-  );
+  const [rows, posAccounts, reclassMap] = await Promise.all([
+    db.sequelize.query(
+      `SELECT
+         ce.entry_id,
+         ce.created_by AS cashier_user_id,
+         ce.mode_of_payment,
+         ce.bank_account_id,
+         ce.cost
+       FROM customer_entries ce
+       WHERE ce.facilityId = :facilityId
+         AND ce.type = 'deposit'
+         AND ce.cost > 0
+         AND DATE(ce.created_at) = :reconDate
+         AND ${COLLECTION_ENTRY_FILTER.replace(/\n/g, " ")}
+         ${branchClause()}`,
+      {
+        replacements,
+        type: db.Sequelize.QueryTypes.SELECT,
+      },
+    ),
+    loadPosTillAccounts(facilityId),
+    loadCashToPosReclass({
+      facilityId,
+      fromDate: reconDate,
+      toDate: reconDate,
+      branchId: replacements.branchId,
+    }),
+  ]);
 
   const byCashier = {};
   for (const row of rows || []) {
@@ -160,11 +168,10 @@ async function loadExpectedByCashier(facilityId, reconDate, branchId) {
         expected_transfer: 0,
       };
     }
-    const side = classifyMode(row.mode_of_payment);
-    const total = money(row.total);
-    if (side === "cash") byCashier[cashierId].expected_cash += total;
-    else if (side === "card") byCashier[cashierId].expected_card += total;
-    else if (side === "transfer") byCashier[cashierId].expected_transfer += total;
+    const sides = collectionSideAmounts(row, posAccounts.ids, reclassMap);
+    byCashier[cashierId].expected_cash += sides.cash;
+    byCashier[cashierId].expected_card += sides.card;
+    byCashier[cashierId].expected_transfer += sides.transfer;
   }
 
   Object.values(byCashier).forEach((c) => {
@@ -1160,57 +1167,90 @@ exports.getCashierLines = async (req, res) => {
       });
     }
 
-    const rows = await db.sequelize.query(
-      `SELECT
-         ce.entry_id,
-         ce.receiptNo AS sale_code,
-         ce.link_id,
-         ce.customerNo AS customer_no,
-         COALESCE(c.fullname, ce.customerNo) AS customer_name,
-         ce.mode_of_payment,
-         ce.cost AS amount,
-         ce.description,
-         ce.created_at
-       FROM customer_entries ce
-       LEFT JOIN customers c
-         ON c.customerNo = ce.customerNo
-        AND c.facilityId = ce.facilityId
-       WHERE ce.facilityId = :facilityId
-         AND ce.created_by = :cashierUserId
-         AND ce.type = 'deposit'
-         AND ce.cost > 0
-         AND DATE(ce.created_at) = :reconDate
-         AND ${COLLECTION_ENTRY_FILTER.replace(/\n/g, " ")}
-         ${branchClause()}
-       ORDER BY ce.created_at ASC`,
-      {
-        replacements: {
-          facilityId,
-          cashierUserId,
-          reconDate,
-          branchId,
+    const [rows, posAccounts, reclassMap] = await Promise.all([
+      db.sequelize.query(
+        `SELECT
+           ce.entry_id,
+           ce.receiptNo AS sale_code,
+           ce.link_id,
+           ce.customerNo AS customer_no,
+           COALESCE(c.fullname, ce.customerNo) AS customer_name,
+           ce.mode_of_payment,
+           ce.bank_account_id,
+           ce.cost AS amount,
+           ce.description,
+           ce.created_at
+         FROM customer_entries ce
+         LEFT JOIN customers c
+           ON c.customerNo = ce.customerNo
+          AND c.facilityId = ce.facilityId
+         WHERE ce.facilityId = :facilityId
+           AND ce.created_by = :cashierUserId
+           AND ce.type = 'deposit'
+           AND ce.cost > 0
+           AND DATE(ce.created_at) = :reconDate
+           AND ${COLLECTION_ENTRY_FILTER.replace(/\n/g, " ")}
+           ${branchClause()}
+         ORDER BY ce.created_at ASC`,
+        {
+          replacements: {
+            facilityId,
+            cashierUserId,
+            reconDate,
+            branchId,
+          },
+          type: db.Sequelize.QueryTypes.SELECT,
         },
-        type: db.Sequelize.QueryTypes.SELECT,
-      },
-    );
+      ),
+      loadPosTillAccounts(facilityId),
+      loadCashToPosReclass({
+        facilityId,
+        fromDate: reconDate,
+        toDate: reconDate,
+        branchId,
+      }),
+    ]);
 
-    const lines = (rows || [])
-      .map((r) => {
-        const side = classifyMode(r.mode_of_payment);
-        if (!side) return null;
-        return {
+    const lines = [];
+    for (const r of rows || []) {
+      const sides = collectionSideAmounts(r, posAccounts.ids, reclassMap);
+      const base = {
+        sale_code: r.sale_code || r.link_id || null,
+        customer_no: r.customer_no,
+        customer_name: r.customer_name,
+        mode_of_payment: r.mode_of_payment,
+        description: r.description,
+        created_at: r.created_at,
+      };
+      if (sides.cash > 0) {
+        lines.push({
+          ...base,
           entry_id: r.entry_id,
-          sale_code: r.sale_code || r.link_id || null,
-          customer_no: r.customer_no,
-          customer_name: r.customer_name,
-          payment_type: side,
-          mode_of_payment: r.mode_of_payment,
-          amount: money(r.amount),
-          description: r.description,
-          created_at: r.created_at,
-        };
-      })
-      .filter(Boolean);
+          payment_type: "cash",
+          amount: sides.cash,
+        });
+      }
+      if (sides.card > 0) {
+        lines.push({
+          ...base,
+          entry_id: sides.reclassed > 0 ? `${r.entry_id}-pos` : r.entry_id,
+          payment_type: "card",
+          amount: sides.card,
+          description:
+            sides.reclassed > 0
+              ? `${r.description || ""} (moved to POS)`.trim()
+              : r.description,
+        });
+      }
+      if (sides.transfer > 0) {
+        lines.push({
+          ...base,
+          entry_id: r.entry_id,
+          payment_type: "transfer",
+          amount: sides.transfer,
+        });
+      }
+    }
 
     const tillSpend = await loadTillSpend({
       facilityId,

@@ -10,7 +10,9 @@ const {
   loadHandedToSafe,
   retireAfterHandIn,
   money: tillMoney,
-  classifyCollectionMode,
+  loadPosTillAccounts,
+  loadCashToPosReclass,
+  collectionSideAmounts,
 } = require("../utils/tillCollections");
 const { isWalkInCustomer, parseCreditLimitValue } = require("../utils/customerKind");
 const { toBankAccountId } = require("../utils/bankAccountId");
@@ -2980,58 +2982,71 @@ exports.getTillReport = async (req, res) => {
       collectorClause = "AND ce.created_by = :cashierUserId";
     }
 
-    const collectedRows = await db.sequelize.query(
-      `SELECT
-         ce.entry_id,
-         ce.receiptNo,
-         ce.link_id,
-         ce.customerNo,
-         COALESCE(c.fullname, ce.customerNo) AS customer_name,
-         ce.mode_of_payment,
-         ce.cost,
-         ce.description,
-         ce.created_at,
-         ce.created_by
-       FROM customer_entries ce
-       LEFT JOIN customers c
-         ON c.customerNo = ce.customerNo
-        AND c.facilityId = ce.facilityId
-       WHERE ce.facilityId = :facilityId
-         AND ce.type = 'deposit'
-         AND ce.cost > 0
-         AND ce.created_at >= :histFromStart
-         AND ce.created_at < :histToEnd
-         AND (
-           ce.description LIKE 'Sale payment%'
-           OR ce.link_id LIKE 'INV-%'
-           OR ce.receiptNo LIKE 'INV-%'
-           OR ce.receiptNo LIKE 'AD-%'
-           OR ce.description LIKE '%advance%'
-           OR ce.description LIKE '%Advance%'
-           OR ce.description LIKE '%Verification Points advance%'
-           OR ce.description LIKE '%Collection Points advance%'
-         )
-         ${collectorClause}
-       ORDER BY ce.created_at DESC`,
-      {
-        replacements,
-        type: db.Sequelize.QueryTypes.SELECT,
-      },
-    );
+    const [collectedRows, posAccounts, reclassMap] = await Promise.all([
+      db.sequelize.query(
+        `SELECT
+           ce.entry_id,
+           ce.receiptNo,
+           ce.link_id,
+           ce.customerNo,
+           COALESCE(c.fullname, ce.customerNo) AS customer_name,
+           ce.mode_of_payment,
+           ce.bank_account_id,
+           ce.cost,
+           ce.description,
+           ce.created_at,
+           ce.created_by
+         FROM customer_entries ce
+         LEFT JOIN customers c
+           ON c.customerNo = ce.customerNo
+          AND c.facilityId = ce.facilityId
+         WHERE ce.facilityId = :facilityId
+           AND ce.type = 'deposit'
+           AND ce.cost > 0
+           AND ce.created_at >= :histFromStart
+           AND ce.created_at < :histToEnd
+           AND (
+             ce.description LIKE 'Sale payment%'
+             OR ce.link_id LIKE 'INV-%'
+             OR ce.receiptNo LIKE 'INV-%'
+             OR ce.receiptNo LIKE 'AD-%'
+             OR ce.description LIKE '%advance%'
+             OR ce.description LIKE '%Advance%'
+             OR ce.description LIKE '%Verification Points advance%'
+             OR ce.description LIKE '%Collection Points advance%'
+           )
+           ${collectorClause}
+         ORDER BY ce.created_at DESC`,
+        {
+          replacements,
+          type: db.Sequelize.QueryTypes.SELECT,
+        },
+      ),
+      loadPosTillAccounts(facilityId),
+      loadCashToPosReclass({
+        facilityId,
+        fromDate: histFrom,
+        toDate: histTo,
+      }),
+    ]);
 
     const collectedLines = [];
     for (const row of collectedRows || []) {
-      const side = classifyCollectionMode(row.mode_of_payment);
-      if (side !== mode) continue;
+      const sides = collectionSideAmounts(row, posAccounts.ids, reclassMap);
+      const amount = tillMoney(sides[mode]);
+      if (amount <= 0) continue;
       collectedLines.push({
         id: row.entry_id,
         sale_code: row.link_id || row.receiptNo || "",
         party: row.customer_name || row.customerNo || "",
-        description: row.description || "",
-        amount: tillMoney(row.cost),
+        description:
+          mode === "card" && sides.reclassed > 0
+            ? `${row.description || ""} (moved to POS)`.trim()
+            : row.description || "",
+        amount,
         transaction_date: row.created_at,
         user_id: row.created_by || null,
-        till_mode: side,
+        till_mode: mode,
       });
     }
 
@@ -3973,8 +3988,10 @@ exports.getCashierDashboard = async (req, res) => {
     ] = await Promise.all([
       db.sequelize.query(
         `SELECT
-           LOWER(TRIM(ce.mode_of_payment)) AS mode_of_payment,
-           SUM(ce.cost) AS total
+           ce.entry_id,
+           ce.mode_of_payment,
+           ce.bank_account_id,
+           ce.cost
          FROM customer_entries ce
          WHERE ce.facilityId = :facilityId
            AND ce.type = 'deposit'
@@ -3991,8 +4008,7 @@ exports.getCashierDashboard = async (req, res) => {
              OR ce.description LIKE '%Verification Points advance%' OR ce.description LIKE '%Collection Points advance%'
            )
            ${branchClause}
-           ${collectorClause}
-         GROUP BY LOWER(TRIM(ce.mode_of_payment))`,
+           ${collectorClause}`,
         {
           replacements: todayReplacements,
           type: db.Sequelize.QueryTypes.SELECT,
@@ -4088,28 +4104,28 @@ exports.getCashierDashboard = async (req, res) => {
       }),
     ]);
 
+    const dashboardBranchId =
+      branchId && branchId !== "all" && Number.isFinite(parseInt(branchId, 10))
+        ? parseInt(branchId, 10)
+        : 0;
+    const [posAccounts, reclassMap] = await Promise.all([
+      loadPosTillAccounts(facilityId),
+      loadCashToPosReclass({
+        facilityId,
+        fromDate: histFrom,
+        toDate: histTo,
+        branchId: dashboardBranchId,
+      }),
+    ]);
+
     let collected_cash = 0;
     let collected_transfer = 0;
     let collected_card = 0;
     for (const row of todayRows || []) {
-      const mode = String(row.mode_of_payment || "").toLowerCase();
-      const total = Number(row.total) || 0;
-      if (mode === "cash") collected_cash += total;
-      else if (mode === "card") collected_card += total;
-      else if (
-        mode === "bank" ||
-        mode === "transfer" ||
-        mode === "bank transfer" ||
-        mode === "cheque"
-      ) {
-        collected_transfer += total;
-      } else if (
-        mode === "split" ||
-        mode === "cash+transfer" ||
-        mode === "cash + transfer"
-      ) {
-        // Split advances are stored as separate cash/bank rows; ignore aggregate if any
-      }
+      const sides = collectionSideAmounts(row, posAccounts.ids, reclassMap);
+      collected_cash += sides.cash;
+      collected_card += sides.card;
+      collected_transfer += sides.transfer;
     }
 
     const imprest_cash = tillMoney(tillSpend.imprest?.cash);
