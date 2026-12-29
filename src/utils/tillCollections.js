@@ -182,6 +182,41 @@ function emptyTillBucket() {
   return { cash: 0, card: 0, transfer: 0, lines: [] };
 }
 
+const USER_TILL_TRANSFER_TYPE = "user_till_transfer";
+
+let cashTransferUserColumnsReady = false;
+async function ensureCashTransferUserColumns() {
+  if (cashTransferUserColumnsReady) return;
+  try {
+    const cols = await db.sequelize.query(
+      `SELECT COLUMN_NAME AS name
+         FROM INFORMATION_SCHEMA.COLUMNS
+        WHERE TABLE_SCHEMA = DATABASE()
+          AND TABLE_NAME = 'cash_transfers'
+          AND COLUMN_NAME IN ('from_user_id', 'to_user_id')`,
+      { type: db.Sequelize.QueryTypes.SELECT },
+    );
+    const have = new Set(
+      (cols || []).map((c) => String(c.name || c.COLUMN_NAME || "")),
+    );
+    const adds = [];
+    if (!have.has("from_user_id")) {
+      adds.push("ADD COLUMN from_user_id VARCHAR(100) NULL");
+    }
+    if (!have.has("to_user_id")) {
+      adds.push("ADD COLUMN to_user_id VARCHAR(100) NULL");
+    }
+    if (adds.length) {
+      await db.sequelize.query(
+        `ALTER TABLE cash_transfers ${adds.join(", ")}`,
+      );
+    }
+    cashTransferUserColumnsReady = true;
+  } catch (err) {
+    console.warn("ensureCashTransferUserColumns:", err.message);
+  }
+}
+
 /** Till left after collections, spend, and a confirmed hand-in. */
 function retireAfterHandIn(collected, spent, handed) {
   return money(Math.max(0, money(collected) - money(spent) - money(handed)));
@@ -251,6 +286,7 @@ async function loadTillCashTransfersOut({
 }) {
   const empty = { cash: 0, lines: [] };
   if (!facilityId || !fromDate || !toDate) return empty;
+  await ensureCashTransferUserColumns();
   try {
     let tillCashCodes = [];
     try {
@@ -299,8 +335,9 @@ async function loadTillCashTransfersOut({
       "`date` BETWEEN :fromDate AND :toDate",
       "amount > 0",
       "(status IS NULL OR LOWER(status) IN ('completed', 'posted', 'paid', ''))",
-      "LOWER(IFNULL(transaction_type, '')) NOT IN ('cash_to_safe', 'cash_shortage')",
+      "LOWER(IFNULL(transaction_type, '')) NOT IN ('cash_to_safe', 'cash_shortage', 'user_till_transfer')",
       "LOWER(IFNULL(remarks, '')) NOT LIKE 'collection reconciliation%'",
+      "(from_user_id IS NULL OR from_user_id = '')",
     ];
     const replacements = {
       facilityId: String(facilityId),
@@ -366,8 +403,210 @@ async function loadTillCashTransfersOut({
 }
 
 /**
+ * User-to-user till custody. Keyed by from_user_id / to_user_id, not created_by.
+ * Does not post GL. Out reduces sender cash to retire; in increases receiver.
+ */
+async function loadTillUserTransfers({
+  facilityId,
+  fromDate,
+  toDate,
+  cashierUserId = null,
+}) {
+  const empty = {
+    in: { cash: 0, lines: [] },
+    out: { cash: 0, lines: [] },
+  };
+  if (!facilityId || !fromDate || !toDate) return empty;
+  await ensureCashTransferUserColumns();
+  try {
+    const where = [
+      "facilityId = :facilityId",
+      "`date` BETWEEN :fromDate AND :toDate",
+      "amount > 0",
+      "(status IS NULL OR LOWER(status) IN ('completed', 'posted', 'paid', ''))",
+      "LOWER(IFNULL(transaction_type, '')) = :userTillType",
+      "from_user_id IS NOT NULL",
+      "from_user_id <> ''",
+      "to_user_id IS NOT NULL",
+      "to_user_id <> ''",
+    ];
+    const replacements = {
+      facilityId: String(facilityId),
+      fromDate,
+      toDate,
+      userTillType: USER_TILL_TRANSFER_TYPE,
+    };
+    if (cashierUserId) {
+      where.push("(from_user_id = :cashierUserId OR to_user_id = :cashierUserId)");
+      replacements.cashierUserId = String(cashierUserId);
+    }
+    const rows = await db.sequelize.query(
+      `SELECT transfer_id, amount, remarks, created_by, from_user_id, to_user_id,
+              \`date\` AS transaction_date, created_at, reference_number
+         FROM cash_transfers
+        WHERE ${where.join(" AND ")}
+        ORDER BY \`date\` DESC, created_at DESC`,
+      {
+        replacements,
+        type: db.Sequelize.QueryTypes.SELECT,
+      },
+    );
+
+    const incoming = { cash: 0, lines: [] };
+    const outgoing = { cash: 0, lines: [] };
+    const cashier = cashierUserId ? String(cashierUserId) : "";
+    for (const row of rows || []) {
+      const amount = money(row.amount);
+      const fromId = String(row.from_user_id || "").trim();
+      const toId = String(row.to_user_id || "").trim();
+      const base = {
+        id: row.transfer_id,
+        sale_code: row.reference_number || row.transfer_id,
+        description: row.remarks || `User till transfer ${fromId} → ${toId}`,
+        till_mode: "cash",
+        amount,
+        transaction_date: row.created_at || row.transaction_date,
+        from_user_id: fromId,
+        to_user_id: toId,
+        created_by: row.created_by,
+      };
+      if (!cashier || fromId === cashier) {
+        outgoing.cash += amount;
+        outgoing.lines.push({
+          ...base,
+          user_id: fromId,
+          payment_type: "user till transfer out",
+        });
+      }
+      if (!cashier || toId === cashier) {
+        incoming.cash += amount;
+        incoming.lines.push({
+          ...base,
+          user_id: toId,
+          payment_type: "user till transfer in",
+        });
+      }
+    }
+    return {
+      in: { cash: money(incoming.cash), lines: incoming.lines },
+      out: { cash: money(outgoing.cash), lines: outgoing.lines },
+    };
+  } catch (err) {
+    console.warn("loadTillUserTransfers:", err.message);
+    return empty;
+  }
+}
+
+const COLLECTION_ENTRY_FILTER = `
+  (
+    ce.description LIKE 'Sale payment%'
+    OR ce.link_id LIKE 'INV-%'
+    OR ce.receiptNo LIKE 'INV-%'
+    OR ce.receiptNo LIKE 'AD-%'
+    OR ce.description LIKE '%advance%'
+    OR ce.description LIKE '%Advance%'
+    OR ce.description LIKE '%Collection Points advance%'
+    OR ce.description LIKE '%Verification Points advance%'
+  )
+`;
+
+async function loadUserCollectedCash({
+  facilityId,
+  fromDate,
+  toDate,
+  cashierUserId,
+}) {
+  if (!facilityId || !fromDate || !toDate || !cashierUserId) return 0;
+  try {
+    const rows = await db.sequelize.query(
+      `SELECT COALESCE(SUM(ce.cost), 0) AS total
+         FROM customer_entries ce
+        WHERE ce.facilityId = :facilityId
+          AND ce.type = 'deposit'
+          AND ce.cost > 0
+          AND ce.created_by = :cashierUserId
+          AND ce.created_at >= :fromDate
+          AND ce.created_at < DATE_ADD(:toDate, INTERVAL 1 DAY)
+          AND LOWER(TRIM(ce.mode_of_payment)) = 'cash'
+          AND ${COLLECTION_ENTRY_FILTER.replace(/\n/g, " ")}`,
+      {
+        replacements: {
+          facilityId: String(facilityId),
+          cashierUserId: String(cashierUserId),
+          fromDate,
+          toDate,
+        },
+        type: db.Sequelize.QueryTypes.SELECT,
+      },
+    );
+    return money(rows?.[0]?.total);
+  } catch (err) {
+    console.warn("loadUserCollectedCash:", err.message);
+    return 0;
+  }
+}
+
+async function getUserCashToRetire({
+  facilityId,
+  date,
+  userId,
+}) {
+  const empty = {
+    collected: 0,
+    transferred_in: 0,
+    transferred_out: 0,
+    spent: 0,
+    handed: 0,
+    retire: 0,
+  };
+  if (!facilityId || !date || !userId) return empty;
+  const [collected, spend, handed, userTill] = await Promise.all([
+    loadUserCollectedCash({
+      facilityId,
+      fromDate: date,
+      toDate: date,
+      cashierUserId: userId,
+    }),
+    loadTillSpend({
+      facilityId,
+      fromDate: date,
+      toDate: date,
+      cashierUserId: userId,
+    }),
+    loadHandedToSafe({
+      facilityId,
+      fromDate: date,
+      toDate: date,
+      cashierUserId: userId,
+    }),
+    loadTillUserTransfers({
+      facilityId,
+      fromDate: date,
+      toDate: date,
+      cashierUserId: userId,
+    }),
+  ]);
+  const transferredIn = money(userTill.in?.cash);
+  const transferredOut = money(userTill.out?.cash);
+  const spent = money(spend.cash);
+  return {
+    collected: money(collected),
+    transferred_in: transferredIn,
+    transferred_out: transferredOut,
+    spent,
+    handed: money(handed.cash),
+    retire: retireAfterHandIn(
+      money(collected) + transferredIn,
+      spent,
+      handed.cash,
+    ),
+  };
+}
+
+/**
  * Imprest + Pay Bill spend for a till, optionally limited to one cashier.
- * Cash till also subtracts inter-bank / cash-to-bank transfers out.
+ * Cash till also subtracts inter-bank / cash-to-bank transfers out
+ * and user-to-user till transfers out.
  */
 async function loadTillSpend({
   facilityId,
@@ -375,7 +614,7 @@ async function loadTillSpend({
   toDate,
   cashierUserId = null,
 }) {
-  const [imprest, payBills, cashTransfers] = await Promise.all([
+  const [imprest, payBills, cashTransfers, userTillTransfers] = await Promise.all([
     loadTillExpenses({
       facilityId,
       fromDate,
@@ -394,15 +633,23 @@ async function loadTillSpend({
       toDate,
       cashierUserId,
     }),
+    loadTillUserTransfers({
+      facilityId,
+      fromDate,
+      toDate,
+      cashierUserId,
+    }),
   ]);
   return {
     imprest,
     payBills,
     cashTransfers,
+    userTillTransfers,
     cash: money(
       (imprest.cash || 0) +
         (payBills.cash || 0) +
-        (cashTransfers.cash || 0),
+        (cashTransfers.cash || 0) +
+        (userTillTransfers.out?.cash || 0),
     ),
     card: money((imprest.card || 0) + (payBills.card || 0)),
     transfer: money((imprest.transfer || 0) + (payBills.transfer || 0)),
@@ -410,6 +657,7 @@ async function loadTillSpend({
       ...(imprest.lines || []),
       ...(payBills.lines || []),
       ...(cashTransfers.lines || []),
+      ...(userTillTransfers.out?.lines || []),
     ],
   };
 }
@@ -421,8 +669,13 @@ module.exports = {
   loadTillExpenses,
   loadTillPayBills,
   loadTillCashTransfersOut,
+  loadTillUserTransfers,
   loadTillSpend,
   loadHandedToSafe,
+  loadUserCollectedCash,
+  getUserCashToRetire,
   retireAfterHandIn,
   emptyTillBucket,
+  ensureCashTransferUserColumns,
+  USER_TILL_TRANSFER_TYPE,
 };

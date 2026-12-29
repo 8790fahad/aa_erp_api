@@ -3,6 +3,7 @@ const {
   money,
   classifyCollectionMode,
   loadTillSpend,
+  loadTillUserTransfers,
 } = require("../utils/tillCollections");
 const { getAndUpdateNumber } = require("../services/numberGen");
 
@@ -248,6 +249,58 @@ async function expectedAfterExpenses(facilityId, reconDate, branchId) {
       c.collected_transfer = money(c.expected_transfer);
     }
   });
+
+  const userTill = await loadTillUserTransfers({
+    facilityId,
+    fromDate: reconDate,
+    toDate: reconDate,
+  });
+  const inByCashier = {};
+  for (const line of userTill.in?.lines || []) {
+    const id = String(line.user_id || "").trim();
+    if (!id) continue;
+    inByCashier[id] = money((inByCashier[id] || 0) + money(line.amount));
+  }
+  Object.keys(inByCashier).forEach((id) => {
+    if (!expectedMap[id]) {
+      expectedMap[id] = {
+        cashier_user_id: id,
+        expected_cash: 0,
+        expected_card: 0,
+        expected_transfer: 0,
+        expected_total: 0,
+        expenses_cash: 0,
+        expenses_card: 0,
+        expenses_transfer: 0,
+        collected_cash: 0,
+        collected_card: 0,
+        collected_transfer: 0,
+      };
+    }
+    const inn = money(inByCashier[id]);
+    expectedMap[id].transferred_in_cash = inn;
+    expectedMap[id].expected_cash = money(
+      Math.max(0, money(expectedMap[id].expected_cash) + inn),
+    );
+    expectedMap[id].expected_total = money(
+      expectedMap[id].expected_cash +
+        expectedMap[id].expected_card +
+        expectedMap[id].expected_transfer,
+    );
+  });
+  Object.values(expectedMap).forEach((c) => {
+    if (c.transferred_in_cash == null) c.transferred_in_cash = 0;
+    if (c.transferred_out_cash == null) {
+      c.transferred_out_cash = 0;
+    }
+  });
+  for (const line of userTill.out?.lines || []) {
+    const id = String(line.user_id || "").trim();
+    if (!id || !expectedMap[id]) continue;
+    expectedMap[id].transferred_out_cash = money(
+      (expectedMap[id].transferred_out_cash || 0) + money(line.amount),
+    );
+  }
   return { expectedMap };
 }
 
@@ -951,7 +1004,11 @@ exports.getSummary = async (req, res) => {
         return {
           cashier_user_id: id,
           cashier_name: cashierName,
-          collected_cash: money(expected.collected_cash || expected.expected_cash),
+          collected_cash: money(
+            expected.collected_cash != null
+              ? expected.collected_cash
+              : expected.expected_cash,
+          ),
           collected_card: money(expected.collected_card || expected.expected_card),
           collected_transfer: money(
             expected.collected_transfer || expected.expected_transfer,
@@ -1172,6 +1229,25 @@ exports.getCashierLines = async (req, res) => {
         amount: -money(exp.amount),
         description: exp.description,
         created_at: exp.transaction_date,
+      });
+    }
+    const userTillIn = await loadTillUserTransfers({
+      facilityId,
+      fromDate: reconDate,
+      toDate: reconDate,
+      cashierUserId,
+    });
+    for (const inn of userTillIn.in?.lines || []) {
+      lines.push({
+        entry_id: `utin-${inn.id}`,
+        sale_code: inn.sale_code,
+        customer_no: null,
+        customer_name: inn.description || "User till transfer in",
+        payment_type: inn.payment_type,
+        mode_of_payment: "cash",
+        amount: money(inn.amount),
+        description: inn.description,
+        created_at: inn.transaction_date,
       });
     }
 

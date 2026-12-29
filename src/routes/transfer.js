@@ -6,6 +6,24 @@ app.post("/cash-transfer",
   cashTransferController.createCashTransfer
 );
 
+// User-to-user till custody (no GL). Keep account cash transfer routes unchanged.
+app.get(
+  "/api/v1/cash-transfers/user-till",
+  cashTransferController.getUserTillTransferContext,
+);
+app.get(
+  "/cash-transfers/user-till",
+  cashTransferController.getUserTillTransferContext,
+);
+app.post(
+  "/api/v1/cash-transfers/user-till",
+  cashTransferController.createUserTillTransfer,
+);
+app.post(
+  "/cash-transfers/user-till",
+  cashTransferController.createUserTillTransfer,
+);
+
 // Get all cash transfers for a facility with optional status filtering
 app.get("/get-cash-transfers/:facilityId/:status/:userId/list",
   cashTransferController.getAllCashTransfers

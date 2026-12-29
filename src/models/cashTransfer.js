@@ -84,6 +84,16 @@ module.exports = (sequelize, DataTypes) => {
         allowNull: true,
         field: "created_by",
       },
+      from_user_id: {
+        type: DataTypes.STRING(100),
+        allowNull: true,
+        field: "from_user_id",
+      },
+      to_user_id: {
+        type: DataTypes.STRING(100),
+        allowNull: true,
+        field: "to_user_id",
+      },
       reference_number: {
         type: DataTypes.STRING(50),
         allowNull: true,
@@ -117,6 +127,8 @@ module.exports = (sequelize, DataTypes) => {
         { fields: ["facilityId"] },
         { fields: ["status"] },
         { fields: ["created_by"] },
+        { fields: ["from_user_id"] },
+        { fields: ["to_user_id"] },
         { fields: ["from_account"] },
         { fields: ["to_account"] },
         { fields: ["date"] },

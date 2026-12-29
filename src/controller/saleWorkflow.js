@@ -3049,6 +3049,10 @@ exports.getTillReport = async (req, res) => {
     );
     const cashTransferLines =
       mode === "cash" ? spend.cashTransfers?.lines || [] : [];
+    const userTillOutLines =
+      mode === "cash" ? spend.userTillTransfers?.out?.lines || [] : [];
+    const userTillInLines =
+      mode === "cash" ? spend.userTillTransfers?.in?.lines || [] : [];
 
     const nameIds = new Set();
     for (const line of [
@@ -3056,6 +3060,8 @@ exports.getTillReport = async (req, res) => {
       ...imprestLines,
       ...payBillLines,
       ...cashTransferLines,
+      ...userTillOutLines,
+      ...userTillInLines,
     ]) {
       if (line.user_id) nameIds.add(String(line.user_id));
     }
@@ -3095,6 +3101,12 @@ exports.getTillReport = async (req, res) => {
     const cashTransferTotal = tillMoney(
       cashTransferLines.reduce((s, l) => s + (Number(l.amount) || 0), 0),
     );
+    const userTillOutTotal = tillMoney(
+      userTillOutLines.reduce((s, l) => s + (Number(l.amount) || 0), 0),
+    );
+    const userTillInTotal = tillMoney(
+      userTillInLines.reduce((s, l) => s + (Number(l.amount) || 0), 0),
+    );
     const handed = await loadHandedToSafe({
       facilityId,
       fromDate: histFrom,
@@ -3125,10 +3137,18 @@ exports.getTillReport = async (req, res) => {
           total: cashTransferTotal,
           lines: withNames(cashTransferLines),
         },
+        user_till_transfers_in: {
+          total: userTillInTotal,
+          lines: withNames(userTillInLines),
+        },
+        user_till_transfers_out: {
+          total: userTillOutTotal,
+          lines: withNames(userTillOutLines),
+        },
         handed_to_safe: handedTotal,
         retire: retireAfterHandIn(
-          collectedTotal,
-          imprestTotal + payBillTotal + cashTransferTotal,
+          collectedTotal + userTillInTotal,
+          imprestTotal + payBillTotal + cashTransferTotal + userTillOutTotal,
           handedTotal,
         ),
       },
@@ -4099,6 +4119,8 @@ exports.getCashierDashboard = async (req, res) => {
     const pay_bills_card = tillMoney(tillSpend.payBills?.card);
     const pay_bills_transfer = tillMoney(tillSpend.payBills?.transfer);
     const cash_transfers_out = tillMoney(tillSpend.cashTransfers?.cash);
+    const user_till_in = tillMoney(tillSpend.userTillTransfers?.in?.cash);
+    const user_till_out = tillMoney(tillSpend.userTillTransfers?.out?.cash);
     const expenses_cash = tillMoney(tillSpend.cash);
     const expenses_card = tillMoney(tillSpend.card);
     const expenses_transfer = tillMoney(tillSpend.transfer);
@@ -4106,7 +4128,7 @@ exports.getCashierDashboard = async (req, res) => {
     const handed_card = tillMoney(handed.card);
     const handed_transfer = tillMoney(handed.transfer);
     const retire_cash = retireAfterHandIn(
-      collected_cash,
+      collected_cash + user_till_in,
       expenses_cash,
       handed_cash,
     );
@@ -4328,6 +4350,8 @@ exports.getCashierDashboard = async (req, res) => {
           pay_bills_card_today: pay_bills_card,
           pay_bills_transfer_today: pay_bills_transfer,
           cash_transfers_out_today: cash_transfers_out,
+          user_till_transfers_in_today: user_till_in,
+          user_till_transfers_out_today: user_till_out,
           handed_cash_today: handed_cash,
           handed_card_today: handed_card,
           handed_transfer_today: handed_transfer,
