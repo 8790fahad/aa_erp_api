@@ -666,6 +666,15 @@ exports.getAllEmployees = async (req, res) => {
         { lastName: { [Op.like]: `%${search}%` } },
         { employeeId: { [Op.like]: `%${search}%` } },
         { designation: { [Op.like]: `%${search}%` } },
+        db.sequelize.where(
+          db.sequelize.fn(
+            "concat",
+            db.sequelize.col("firstName"),
+            " ",
+            db.sequelize.col("lastName"),
+          ),
+          { [Op.like]: `%${search}%` },
+        ),
       ];
     }
 

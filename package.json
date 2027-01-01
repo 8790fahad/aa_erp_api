@@ -6,7 +6,7 @@
   "scripts": {
     "clean": "rm -rf build && mkdir build",
     "start": "node build/app.js",
-    "dev": "nodemon --exec babel-node src/app.js",
+    "dev": "node scripts/free-dev-port.js && nodemon --delay 1 --exec babel-node src/app.js",
     "build-server": "babel src --out-dir build --copy-files --source-maps",
     "build": "rm -rf build-next && babel src --out-dir build-next --copy-files --source-maps && rm -rf build && mv build-next build",
     "install-windows-service": "winser -i",

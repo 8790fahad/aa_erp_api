@@ -233,6 +233,9 @@ if (BASE_PATH && BASE_PATH !== "/") {
   });
 }
 
+// ZKTeco ADMS devices post plain-text punch logs to /iclock/*
+app.use("/iclock", require("express").text({ type: "*/*", limit: "2mb" }));
+
 // Security headers — before public docs routes so e-invoicing pages are covered.
 app.use(
   helmet({
@@ -285,6 +288,13 @@ app.get("/health", (req, res) => {
     ok: true,
     service: "aa_erp_api",
     ts: Date.now(),
+    pid: process.pid,
+    startedAt: app.locals.startedAt || null,
+    features: {
+      zktecoEnroll: true,
+      zktecoPing: true,
+      zktecoAdms: true,
+    },
   });
 });
 app.head("/health", (req, res) => {
@@ -415,6 +425,7 @@ require("./routes/procurement")(app);
 require("./routes/production")(app);
 require("./routes/finishedGoods")(app);
 require("./routes/productionReports")(app);
+require("./routes/zktecoAttendance")(app);
 require("./routes/hr")(app);
 require("./routes/productionRecords")(app);
 require("./routes/products")(app);
@@ -510,6 +521,7 @@ app.use((req, res) => {
 });
 
 const startServer = () => {
+  app.locals.startedAt = new Date().toISOString();
   const server = app.listen(port, function () {
     const host = server.address().address;
     const portNumber = server.address().port;
@@ -600,7 +612,25 @@ const startServer = () => {
           err.message,
         );
       }
+      try {
+        const { startZktecoSyncCron } = require("./jobs/zktecoSyncCron");
+        startZktecoSyncCron();
+      } catch (err) {
+        console.error(
+          `[Worker ${process.pid}] Failed to start ZKTeco attendance sync cron:`,
+          err.message,
+        );
+      }
     }
+  });
+  server.on("error", (err) => {
+    if (err && err.code === "EADDRINUSE") {
+      console.error(
+        `[Worker ${process.pid}] Port ${port} is already in use. Stop the old AA ERP API, then start again so the latest routes can load.`,
+      );
+      process.exit(1);
+    }
+    throw err;
   });
   return server;
 };

@@ -110,6 +110,10 @@ module.exports = (app) => {
     "/api/hr/attendance/report",
     attendanceController.getAttendanceReport
   );
+  app.get(
+    "/api/hr/attendance/monthly-report",
+    attendanceController.getMonthlyAttendanceReport
+  );
   app.post(
     "/api/hr/attendance/manual",
     attendanceController.manualAttendanceEntry
