@@ -92,6 +92,21 @@ exports.saveDevice = async (req, res) => {
       values.commKey = String(commKey);
     }
 
+    if (values.serialNumber) {
+      const serialOwner = await db.zkteco_devices.findOne({
+        where: {
+          serialNumber: values.serialNumber,
+          ...(id ? { id: { [Op.ne]: id } } : {}),
+        },
+      });
+      if (serialOwner) {
+        return res.status(400).json({
+          success: false,
+          message: "This device serial number is already registered to another business",
+        });
+      }
+    }
+
     let device;
     if (id) {
       device = await db.zkteco_devices.findOne({ where: { id, facilityId } });
@@ -315,6 +330,17 @@ exports.serverInfo = async (req, res) => {
       data: {
         localApi: "http://localhost:42844",
         productionApi: "https://nexifour.ng/nexifour",
+        admsOnline: {
+          serverAddress: "nexifour.ng",
+          port: 42844,
+          https: false,
+          path: device?.serialNumber
+            ? `/iclock/cdata/${device.serialNumber}`
+            : "/iclock/cdata",
+          url: device?.serialNumber
+            ? `https://nexifour.ng/nexifour/iclock/cdata/${device.serialNumber}`
+            : "https://nexifour.ng/nexifour/iclock/cdata",
+        },
         currentApi: `${proto}://${host}${basePath === "/" ? "" : basePath}`,
         device: {
           ipAddress: device?.ipAddress || "192.168.1.252",
@@ -331,7 +357,7 @@ exports.serverInfo = async (req, res) => {
           syncDevice: "POST /api/hr/zkteco/devices/:id/sync",
           enrollFingerprint: "POST /api/hr/zkteco/employees/:employeeId/enroll",
           punches: "GET /api/hr/zkteco/punches?facilityId=",
-          adms: "POST /iclock/cdata",
+          adms: "POST /iclock/cdata/:serial",
         },
       },
     });

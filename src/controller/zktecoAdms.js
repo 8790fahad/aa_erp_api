@@ -4,7 +4,9 @@ const db = require("../models");
 const { ingestPunches } = require("../services/zktecoAttendanceService");
 
 function readSerial(req) {
-  return String(req.query.SN || req.query.sn || "").trim();
+  return String(
+    req.params.serial || req.query.SN || req.query.sn || "",
+  ).trim();
 }
 
 function parsePunchTime(value) {
@@ -43,28 +45,10 @@ function looksLikeAttlog(body) {
 }
 
 async function findDeviceBySerial(serial) {
-  if (!db.zkteco_devices) return null;
-
-  if (serial) {
-    const bySerial = await db.zkteco_devices.findOne({
-      where: { serialNumber: serial, enabled: true },
-    });
-    if (bySerial) return bySerial;
-  }
-
-  const enabled = await db.zkteco_devices.findAll({
-    where: { enabled: true },
-    order: [["updatedAt", "DESC"]],
+  if (!db.zkteco_devices || !serial) return null;
+  return db.zkteco_devices.findOne({
+    where: { serialNumber: serial, enabled: true },
   });
-  if (enabled.length === 1) {
-    const device = enabled[0];
-    if (serial && device.serialNumber !== serial) {
-      await device.update({ serialNumber: serial });
-    }
-    return device;
-  }
-
-  return null;
 }
 
 async function markDeviceOnline(device, note) {

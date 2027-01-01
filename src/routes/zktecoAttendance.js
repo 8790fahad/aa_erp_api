@@ -9,6 +9,8 @@ const authenticate = passport.authenticate("jwt", { session: false });
 module.exports = (app) => {
   app.get("/iclock/cdata", adms.cdata);
   app.post("/iclock/cdata", adms.cdata);
+  app.get("/iclock/cdata/:serial", adms.cdata);
+  app.post("/iclock/cdata/:serial", adms.cdata);
   app.get("/iclock/getrequest", adms.getrequest);
   app.post("/iclock/devicecmd", adms.devicecmd);
   app.get("/iclock/registry", adms.registry);
